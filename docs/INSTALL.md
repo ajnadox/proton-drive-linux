@@ -293,7 +293,8 @@ browser, solve it, then press Enter.
 | AUR | `paru -Syu`, or your AUR helper's equivalent |
 | Nix flake | `nix flake update proton-drive-linux`, or change the pinned tag, then rebuild |
 | Fedora Atomic | `rpm-ostree upgrade`, then reboot |
-| `.deb`, release `.rpm` | Download the new release and install it over the old one |
+| `.deb` | `sudo apt update && sudo apt upgrade`, or the system's updater |
+| Release `.rpm` | Download the new release and install it over the old one |
 | `.tar.gz` | Download the new release and run its `install.sh` |
 
 The service switches to the new version the next time it starts. To switch at once:
