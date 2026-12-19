@@ -32,7 +32,7 @@ Version:        %{version}
 Release:        1%{?dist}
 License:        MIT
 URL:            https://proton-drive.narl.io
-ExclusiveArch:  x86_64
+ExclusiveArch:  x86_64 aarch64
 %if 0%{!?git_dir:1}
 Source0:        %{forge}/archive/refs/tags/v%{version}.tar.gz#/%{srcname}-%{version}.tar.gz
 Source1:        %{forge}/releases/download/v%{version}/%{srcname}-vendor-%{version}.tar.xz

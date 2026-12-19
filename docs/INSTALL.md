@@ -19,13 +19,13 @@ again.
 |---|---|---|
 | [Fedora 44 or newer](#fedora-44-or-newer) | COPR repository `narl-rs/proton-drive-linux` | With `dnf upgrade` |
 | [Arch Linux](#arch-linux-aur) | `proton-drive-for-linux` in the AUR | With your AUR helper |
-| [Debian, Ubuntu 24.04 or newer](#debian-and-ubuntu-2404-or-newer) | `.deb` from the release page | Download each release |
+| [Debian, Ubuntu 24.04 or newer](#debian-and-ubuntu-2404-or-newer) (Linux Mint, Pop!_OS, Zorin, elementary) | `.deb` from the release page | With `apt upgrade` and the system's updater |
 | [NixOS](#nixos-flake) | The flake in this repository | With `nix flake update` |
 | [Fedora Atomic](#fedora-atomic-silverblue-kinoite-bazzite-bluefin) (Silverblue, Kinoite, Bazzite, Bluefin) | Home-directory tarball or COPR package layered with `rpm-ostree` | Rerun the tarball installer or use `rpm-ostree upgrade` |
 | [Anything else](#other-distributions), immutable ones included | `.tar.gz` from the release page, installed into your home folder by its `install.sh`, or [build from source](#build-from-source) | Run the new release's `install.sh` |
 
-Release packages are for x86_64. You also need a Secret Service provider, such as GNOME
-Keyring, KWallet or KeePassXC, to keep your session. Most desktops have one already.
+Release packages are for x86_64 and ARM64 (aarch64). You also need a Secret Service provider,
+such as GNOME Keyring, KWallet or KeePassXC, to keep your session. Most desktops have one already.
 
 ### Fedora (44 or newer)
 
@@ -72,11 +72,13 @@ Download the `.deb` from the [latest release](https://github.com/narrrl/proton-d
 and install it:
 
 ```bash
-sudo apt install ./proton-drive-linux_*_amd64.deb
+sudo apt install ./proton-drive-linux_*_amd64.deb   # _arm64.deb on ARM
 ```
 
-There is no APT repository yet, so repeat this for each new release. Turn on **Check for
-updates** in **Preferences** to be told when one is out.
+You do this once. The package adds the project's apt source
+(`/etc/apt/sources.list.d/proton-drive-linux.sources`) and the key its releases are signed with,
+so `sudo apt upgrade`, and the system's own updater, bring each new release like any other
+update. Delete that file to stop them; an upgrade does not bring it back.
 
 ### NixOS (flake)
 
@@ -182,11 +184,12 @@ version. Turn on **Preferences → General → Check for updates** to hear about
 
 ### AppImage
 
-`proton-drive-linux-*-x86_64.AppImage` from the latest release bundles GTK, libadwaita and
-WebKitGTK, so it only needs glibc 2.41 or newer (Debian 13, Ubuntu 25.04, Fedora 42, Arch) and
-FUSE 3 with a setuid `fusermount3`. Open it with [Gear Lever](https://github.com/mijorus/gearlever)
-or [Haul](https://github.com/ilikehamradio/haul) to add it to the applications menu; both update it
-from the release's `.zsync` file, through the update information embedded in the AppImage.
+`proton-drive-linux-*-x86_64.AppImage` (`-aarch64` on ARM) from the latest release bundles GTK,
+libadwaita and WebKitGTK, so it only needs glibc 2.41 or newer (Debian 13, Ubuntu 25.04, Fedora 42,
+Arch) and FUSE 3 with a setuid `fusermount3`. Open it with
+[Gear Lever](https://github.com/mijorus/gearlever) or [Haul](https://github.com/ilikehamradio/haul)
+to add it to the applications menu; both update it from the release's `.zsync` file, through the
+update information embedded in the AppImage.
 
 The AppImage leaves out the OpenGL libraries, which have to match the host's graphics driver. A
 desktop install has them; on a minimal one, install `libegl1` (Debian, Ubuntu), `libglvnd`
@@ -338,7 +341,7 @@ open in an older release, so going back to an older version means clearing the l
    |---|---|
    | COPR (Fedora) | `sudo dnf remove proton-drive-linux`, then `sudo dnf copr remove narl-rs/proton-drive-linux` |
    | Release `.rpm` | `sudo dnf remove proton-drive-linux` |
-   | `.deb` | `sudo apt remove proton-drive-linux` |
+   | `.deb` | `sudo apt purge proton-drive-linux` (`remove` keeps the apt source) |
    | AUR | `sudo pacman -R proton-drive-for-linux` (or the `-bin` or `-git` package) |
    | NixOS | Remove the module and the flake input, then rebuild |
    | Fedora Atomic | `rpm-ostree uninstall proton-drive-linux`, remove `/etc/yum.repos.d/proton-drive-linux.repo`, then reboot |
@@ -381,7 +384,7 @@ session.
 
 | | Minimum |
 |---|---|
-| Architecture | Any that Rust and GTK support. Release packages are x86_64 only |
+| Architecture | Any that Rust and GTK support. Release packages are x86_64 and aarch64 |
 | Kernel | FUSE 3 (`fuse3` package, `/dev/fuse` available to your user) |
 | GTK / libadwaita | GTK 4.12, libadwaita 1.5 (1.8 or newer gets the newest widgets) |
 | WebKitGTK | 6.0, used only for the CAPTCHA page during sign-in |

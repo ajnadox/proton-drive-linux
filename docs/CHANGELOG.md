@@ -11,6 +11,14 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ## [Unreleased]
 
+### Added
+
+- **Debian and Ubuntu get updates through apt.** The `.deb` from the release page now adds the
+  project's apt source and signing key. Install it once, and `apt upgrade` or the system's
+  updater brings each new release. `apt purge` removes the source with the package.
+- **ARM64 packages.** Every release also has `.deb`, `.rpm`, `.tar.gz` and AppImage builds for
+  aarch64, for ARM laptops, Raspberry Pi and Asahi Linux.
+
 ### Fixed
 
 - **A file refreshed right after it was saved keeps its new size.** A refresh of the folder less

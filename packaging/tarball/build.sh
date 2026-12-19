@@ -8,7 +8,9 @@
 # <package> names the tarball: proton-drive-linux (the default), or
 # axion-drive-linux for the build with `--features pdfs-cli/axion,pdfs-gui/axion`
 # (released from narrrl/axion-drive-linux).
-# Writes <output dir>/<package>-<version>-x86_64.tar.gz and prints its path.
+# The architecture is the build host's (uname -m), as the binaries are built
+# on it. Writes <output dir>/<package>-<version>-<arch>.tar.gz and prints its
+# path.
 set -euo pipefail
 
 if [ $# -lt 3 ] || [ $# -gt 4 ]; then
@@ -21,7 +23,8 @@ out="$3"
 package="${4:-proton-drive-linux}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-name="$package-$version-x86_64"
+arch="$(uname -m)"
+name="$package-$version-$arch"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 root="$stage/$name"
@@ -53,6 +56,8 @@ install -Dm644 "$repo/data/basemap-v1.pmtiles" \
 "$repo/po/build.sh" "$root/share/locale"
 "$repo/packaging/completions.sh" "$root/bin/pdfs" "$root/share"
 install -Dm755 "$repo/packaging/tarball/install.sh" "$root/install.sh"
+# install.sh refuses a host of another architecture.
+sed -i "s/@ARCH@/$arch/g" "$root/install.sh"
 
 mkdir -p "$out"
 tarball="$(cd "$out" && pwd)/$name.tar.gz"

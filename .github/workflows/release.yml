@@ -67,10 +67,19 @@ jobs:
           cargo test --workspace --locked
           scripts/fuse-acceptance.sh --offline-only
 
+  # Each architecture on a runner of its own, so the binaries are native and
+  # link against that architecture's Ubuntu 24.04 libraries.
   build-release:
-    name: Build packages
-    runs-on: ubuntu-24.04
+    name: Build packages (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     environment: 'rpm signing'
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     outputs:
       version: ${{ steps.version.outputs.version }}
 
@@ -102,8 +111,10 @@ jobs:
           toolchain: '1.99'
           cache: false
 
-      # Restores the release-profile dependencies that CI builds on main.
+      # Restores the release-profile dependencies that CI builds on main, which
+      # are x86_64 ones: the aarch64 build starts cold.
       - name: Cache Cargo target
+        if: matrix.arch == 'x86_64'
         uses: swatinem/rust-cache@v2
         with:
           shared-key: release
@@ -137,7 +148,9 @@ jobs:
           packaging/tarball/test.sh "$tarball"
 
       # Every crate the build needs, so COPR can build the spec without network.
+      # The same for every architecture, so it is packed once.
       - name: Package vendored crates (.tar.xz)
+        if: matrix.arch == 'x86_64'
         run: |
           mkdir -p dist/.cargo
           (
@@ -145,6 +158,22 @@ jobs:
             cargo vendor --locked --manifest-path ../Cargo.toml vendor > .cargo/config.toml
           )
           tar -cJf proton-drive-linux-vendor-${{ env.VERSION }}.tar.xz -C dist vendor .cargo/config.toml
+
+      # The signing key, for the packages and the apt repository. Without it (a
+      # fork) the packages go out unsigned, and the .deb without the apt source.
+      - name: Import the signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_KEY_NAME: ${{ secrets.GPG_KEY_NAME }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [ -n "$GPG_PRIVATE_KEY" ] && [ -n "$GPG_KEY_NAME" ]; then
+            echo "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --import
+            gpg --export "$GPG_KEY_NAME" > "$RUNNER_TEMP/proton-drive-linux.gpg"
+            echo "APT_KEYRING=$RUNNER_TEMP/proton-drive-linux.gpg" >> "$GITHUB_ENV"
+          else
+            echo "No signing key: the packages are unsigned and the .deb has no apt source."
+          fi
 
       - name: Package Debian package (.deb)
         run: |
@@ -172,7 +201,7 @@ jobs:
             packaging/proton-drive-linux.spec
             
           # Copy built RPM to root directory
-          cp rpmbuild/RPMS/x86_64/*.rpm .
+          cp rpmbuild/RPMS/${{ matrix.arch }}/*.rpm .
 
       # The appimage job packs these from its own runner.
       - name: Keep the binaries for the AppImage
@@ -183,7 +212,7 @@ jobs:
       - name: Upload the binaries for the AppImage
         uses: actions/upload-artifact@v7
         with:
-          name: appimage-binaries
+          name: appimage-binaries-${{ matrix.arch }}
           path: appimage-bin/
           if-no-files-found: error
 
@@ -194,8 +223,7 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           if [ -n "$GPG_PRIVATE_KEY" ] && [ -n "$GPG_KEY_NAME" ]; then
-            echo "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --import
-            
+            # Imported above.
             cat <<EOF > ~/.rpmmacros
           %_signature gpg
           %_gpg_name ${GPG_KEY_NAME}
@@ -211,7 +239,7 @@ jobs:
       - name: Upload Workflow Artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: proton-drive-linux-builds
+          name: proton-drive-linux-builds-${{ matrix.arch }}
           path: |
             *.deb
             *.tar.gz
@@ -228,10 +256,17 @@ jobs:
   # `gh-releases-zsync` update information for this repository's latest
   # release, which is why the .zsync files are published next to them.
   appimage:
-    name: Build the AppImage
+    name: Build the AppImage (${{ matrix.arch }})
     needs: build-release
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     container: debian:trixie
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     defaults:
       run:
         shell: bash
@@ -264,7 +299,7 @@ jobs:
       - name: Download binaries
         uses: actions/download-artifact@v8
         with:
-          name: appimage-binaries
+          name: appimage-binaries-${{ matrix.arch }}
           path: appimage-bin
 
       - name: Package AppImage (.AppImage)
@@ -273,18 +308,100 @@ jobs:
 
       - name: Check the AppImage
         run: |
-          appimage="dist/proton-drive-linux-$VERSION-x86_64.AppImage"
+          appimage="dist/proton-drive-linux-$VERSION-${{ matrix.arch }}.AppImage"
           test -s "$appimage.zsync"
           APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" pdfs --version | grep -F "${VERSION%%-*}"
 
       - name: Upload AppImages
         uses: actions/upload-artifact@v7
         with:
-          name: proton-drive-linux-appimages
+          name: proton-drive-linux-appimages-${{ matrix.arch }}
           path: |
             dist/*.AppImage
             dist/*.AppImage.zsync
           if-no-files-found: error
+
+  # The .deb installs an apt source that reads a flat repository from
+  # `releases/latest/download/`, which GitHub redirects to the newest release:
+  # these are its indexes, signed with the packages' key and uploaded with them.
+  # A fork without the key publishes none, and its .deb has no source.
+  apt-repo:
+    name: Index the apt repository
+    needs: build-release
+    runs-on: ubuntu-24.04
+    environment: 'rpm signing'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: proton-drive-linux-builds-*
+          merge-multiple: true
+          path: packages
+
+      - name: Index and sign
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_KEY_NAME: ${{ secrets.GPG_KEY_NAME }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          mkdir -p apt-repo
+          if [ -n "$GPG_PRIVATE_KEY" ] && [ -n "$GPG_KEY_NAME" ]; then
+            echo "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --import
+            packaging/apt/build-repo.sh packages apt-repo "$GPG_KEY_NAME"
+            # One entry per architecture.
+            test "$(grep -c '^Package: proton-drive-linux$' apt-repo/Packages)" = 2
+          else
+            echo "No signing key: no apt repository."
+          fi
+
+      - name: Upload the apt repository
+        uses: actions/upload-artifact@v7
+        with:
+          name: proton-drive-linux-apt
+          path: apt-repo/
+          if-no-files-found: ignore
+
+  # Installs the .deb by hand on Debian 13 and Ubuntu 24.04, then lets
+  # `apt upgrade` bring a later one through the source it installed, from a
+  # local server that redirects like GitHub. A broken source would stop every
+  # update after it, so it gates the release.
+  apt-test:
+    name: Check apt updates (${{ matrix.arch }})
+    needs: build-release
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ needs.build-release.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          grep -rl packages.microsoft.com /etc/apt/sources.list.d/ | xargs -r sudo rm -f || true
+          sudo apt-get update
+          sudo apt-get install -y apt-utils gettext libfuse3-3 libgtk-4-1 libadwaita-1-0 \
+            libwebkitgtk-6.0-4 libsecret-1-0
+
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: appimage-binaries-${{ matrix.arch }}
+          path: appimage-bin
+
+      - name: Install and upgrade through apt
+        run: |
+          chmod +x appimage-bin/proton-drive-linux/*
+          packaging/apt/test.sh appimage-bin/proton-drive-linux "$VERSION"
 
   # The flake is the Nix release: a tag is what `github:narrrl/proton-drive-linux/vX.Y.Z`
   # pins, so it has to build before the release is announced.
@@ -316,7 +433,7 @@ jobs:
 
   publish:
     name: Create GitHub Release
-    needs: [checks, build-release, appimage, nix]
+    needs: [checks, build-release, appimage, apt-repo, apt-test, nix]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
 
@@ -357,6 +474,12 @@ jobs:
             *.rpm
             *.AppImage
             *.AppImage.zsync
+            Packages
+            Packages.gz
+            Packages.xz
+            Release
+            Release.gpg
+            InRelease
           draft: false
           prerelease: false
         env:

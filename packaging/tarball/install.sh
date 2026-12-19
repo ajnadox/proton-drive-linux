@@ -103,8 +103,9 @@ fi
 [[ -x "$here/bin/pdfs" ]] || die "run install.sh from the unpacked tarball (no bin/pdfs next to it)"
 
 # Missing libraries would only show when the app does not start.
-if [[ "$(uname -m)" != x86_64 ]]; then
-    die "this binary tarball requires an x86-64 Linux host"
+# build.sh writes the tarball's architecture over @ARCH@.
+if [[ "$(uname -m)" != @ARCH@ ]]; then
+    die "this binary tarball is for @ARCH@ Linux hosts, not $(uname -m)"
 fi
 command -v ldd >/dev/null || die "ldd is required to check the tarball's shared libraries"
 missing="$(for exe in pdfs pdfs-app pdfs-tray pdfs-prompt; do
