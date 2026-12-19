@@ -4,7 +4,8 @@ name: Spec test (temporary)
 # COPR and OBS do, on Fedora and openSUSE, installs the package with the
 # distribution's own resolver and runs it.
 on:
-  workflow_dispatch:
+  push:
+    branches: [test/opensuse-spec]
 
 jobs:
   rpm:
