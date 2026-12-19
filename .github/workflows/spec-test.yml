@@ -38,7 +38,7 @@ jobs:
           rpmspec -q --buildrequires --define "version $VERSION" packaging/proton-drive-linux.spec | tee breq
           xargs -d '\n' ${{ matrix.install }} < breq
       - name: Build
-        run: rpmbuild -bb --define "version $VERSION" packaging/proton-drive-linux.spec
+        run: rpmbuild -bb --define "_topdir $HOME/rpmbuild" --define "version $VERSION" packaging/proton-drive-linux.spec
       - name: Install and run
         run: |
           rpm -qpR ~/rpmbuild/RPMS/*/*.rpm
