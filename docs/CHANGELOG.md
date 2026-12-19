@@ -11,6 +11,12 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ## [Unreleased]
 
+### Added
+
+- **openSUSE packages.** Tumbleweed and Slowroll get the client from a repository on the Open
+  Build Service, and updates with `zypper up`. The RPM spec names its build dependencies by
+  their pkg-config names, so it builds on openSUSE as on Fedora.
+
 ### Fixed
 
 - **A file refreshed right after it was saved keeps its new size.** A refresh of the folder less
