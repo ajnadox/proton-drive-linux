@@ -19,7 +19,7 @@ jobs:
           - image: fedora:44
             install: dnf install -y
           - image: opensuse/tumbleweed
-            install: zypper --non-interactive install --no-recommends
+            install: zypper --non-interactive install --no-recommends --allow-unsigned-rpm
     env:
       VERSION: 4.4.0
     steps:
