@@ -936,6 +936,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// What the old computer kept offline is kept on the new one too: a file
+    /// deep in My files that nothing there has listed, a whole folder, and a
+    /// file in an on-demand folder that now has another local path.
+    #[test]
+    #[ignore = "mounts FUSE: run with `cargo test -p pdfs-fuse sim:: -- --ignored`"]
+    fn a_new_computer_keeps_offline_what_the_old_one_kept() {
+        isolate_from_the_developer();
+        let settings = pdfs_core::config::AppDirs::new().unwrap();
+        let drive = FakeDrive::new();
+        let dir = scratch("restore-pins");
+        let old = Daemon::start(&dir.join("old"), drive.client(1, Faults::lan())).unwrap();
+        let ondemand = dir.join("ondemand");
+        sync_folder(&old, &ondemand, "ondemand");
+        let files = [
+            (old.mountpoint.join("Work/a/plan.txt"), b"plan".repeat(500)),
+            (
+                old.mountpoint.join("Album/2026/one.jpg"),
+                b"one".repeat(500),
+            ),
+            (ondemand.join("sub/photo.png"), b"photo".repeat(500)),
+        ];
+        for (path, content) in &files {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        assert!(wait_until(Duration::from_secs(30), || {
+            old.pending().is_ok_and(|items| items.is_empty())
+        }));
+        let in_folder = files[2].0.canonicalize().unwrap();
+        for path in ["Work/a/plan.txt", "Album", in_folder.to_str().unwrap()] {
+            old.request(&Request::Pin { path: path.into() }).unwrap();
+        }
+        // The backup of the last pin is on Drive.
+        std::thread::sleep(Duration::from_secs(5));
+        old.stop().unwrap();
+
+        std::fs::remove_file(settings.machine_id_path()).unwrap();
+        let new = Daemon::start(&dir.join("new"), drive.client(2, Faults::lan())).unwrap();
+        let items = match new.request(&Request::ListRestorableFolders).unwrap() {
+            Response::RestorableFolders { items } => items,
+            other => panic!("unexpected answer {other:?}"),
+        };
+        assert_eq!(items.len(), 1);
+        let restored = dir.join("restored");
+        new.request(&Request::RestoreSyncFolders {
+            items: vec![control::RestoreItem {
+                remote_uid: items[0].remote_uid.clone(),
+                local_path: restored.to_string_lossy().into_owned(),
+                mode: "ondemand".into(),
+            }],
+        })
+        .unwrap();
+        let pins = || match new.request(&Request::ListPins) {
+            Ok(Response::Pins { pins }) => pins,
+            other => panic!("pins: {other:?}"),
+        };
+        // Pins alone are asked for: listing a folder would bring it into the
+        // tree, which the keeper has to do itself.
+        let kept = wait_until(Duration::from_secs(60), || {
+            let pins = pins();
+            pins.len() == 3
+                && pins
+                    .iter()
+                    .all(|pin| pin.cached || pin.is_dir == Some(true))
+        });
+        assert!(kept, "{:?}", pins());
+        let photo = restored.canonicalize().unwrap().join("sub/photo.png");
+        assert!(
+            pins().iter().any(|pin| Path::new(&pin.path) == photo),
+            "the pin opens by the path the file has here: {:?}",
+            pins()
+        );
+        let cached = |folder: &str, name: &str| match new.request(&Request::ListDir {
+            path: folder.into(),
+        }) {
+            Ok(Response::Entries { entries }) => entries.iter().any(|e| e.name == name && e.cached),
+            _ => false,
+        };
+        assert!(wait_until(Duration::from_secs(30), || {
+            cached("Album/2026", "one.jpg")
+        }));
+
+        // With the link gone, only a kept copy can answer the read.
+        std::fs::metadata(new.mountpoint.join("Work/a/plan.txt")).unwrap();
+        std::fs::metadata(&photo).unwrap();
+        new.client.set_online(false);
+        let read = [
+            std::fs::read(new.mountpoint.join("Work/a/plan.txt")).unwrap(),
+            std::fs::read(new.mountpoint.join("Album/2026/one.jpg")).unwrap(),
+            std::fs::read(&photo).unwrap(),
+        ];
+        new.client.set_online(true);
+        for (read, (path, content)) in read.iter().zip(&files) {
+            assert!(read == content, "{} reads the same", path.display());
+        }
+        new.stop().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A folder with files in it is not mounted over, and its files stay where
     /// they are; once it is empty, the mount comes up (B277, #67).
     #[test]
