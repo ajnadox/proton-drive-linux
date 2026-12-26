@@ -28,6 +28,8 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Fixed
 
+- **A new file deleted while it uploads** no longer waits five seconds more to reach Drive's trash after a lost answer,
+  and neither does what is saved under its name next (B425).
 - **A file saved just before the network went away** can be opened for writing again while offline. If the
   answer after the upload was lost, it could give `Input/output error` (B422).
 - **A file deleted and saved again** just before a restart no longer gets a conflict copy with the same content
