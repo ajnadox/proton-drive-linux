@@ -15,6 +15,8 @@
 //! This module is pure data. The upload/download and the restore flow live in
 //! `pdfs-fuse`, next to the client that performs them.
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::mounts::MountMode;
@@ -118,23 +120,21 @@ pub struct Profile {
     pub mountpoint: Option<String>,
 }
 
-/// The ignore patterns a restore on a new computer takes over: those of the
-/// newest profile from a machine named `hostname`, else of the newest one.
-/// `None` when that machine used the built-in list.
+/// The profile of the computer that a restore on a new one continues: the
+/// newest from a machine named `hostname`, else the newest one. Its ignore
+/// patterns and pins are taken over.
 ///
 /// The profile under this computer's own `machine_id` is passed over. It says
 /// what this computer has already.
-pub fn saved_ignore_patterns<'a>(
+pub fn continued_profile<'a>(
     profiles: &'a [Profile],
     machine_id: Option<&str>,
     hostname: &str,
-) -> Option<&'a [String]> {
+) -> Option<&'a Profile> {
     profiles
         .iter()
         .filter(|p| machine_id.is_none() || p.machine_id.as_deref() != machine_id)
-        .max_by_key(|p| (p.hostname == hostname, p.saved_at))?
-        .ignore_patterns
-        .as_deref()
+        .max_by_key(|p| (p.hostname == hostname, p.saved_at))
 }
 
 /// The saved arrangement of the folder with uid `remote_uid`, from the
@@ -168,6 +168,41 @@ pub fn saved_folder<'a>(
 }
 
 impl Profile {
+    /// The pins to set on a computer that restored `folders`, each an
+    /// on-demand folder's remote uid and the local path it has now.
+    ///
+    /// A pin in My files is recorded by its path under the mountpoint and is
+    /// taken as it is. One in an on-demand folder is recorded by its absolute
+    /// path, which moves with the folder. A pin in a folder that is not among
+    /// `folders` is left out: that one was not restored, or is a mirror, which
+    /// has all its files here anyway.
+    pub fn pins_for(&self, folders: &[(String, PathBuf)]) -> Vec<ProfilePin> {
+        let moved = |path: &Path| {
+            let (folder, below) = self
+                .folders
+                .iter()
+                .filter_map(|f| Some((f, path.strip_prefix(&f.local_path).ok()?)))
+                .max_by_key(|(f, _)| f.local_path.len())?;
+            let (_, local) = folders.iter().find(|(uid, _)| *uid == folder.remote_uid)?;
+            // Joining an empty path would end the folder's own in a slash.
+            Some(local.components().chain(below.components()).collect())
+        };
+        self.pins
+            .iter()
+            .filter_map(|pin| {
+                let path = Path::new(&pin.path);
+                let path: PathBuf = match path.is_absolute() {
+                    true => moved(path)?,
+                    false => path.to_path_buf(),
+                };
+                Some(ProfilePin {
+                    path: path.to_string_lossy().into_owned(),
+                    ..pin.clone()
+                })
+            })
+            .collect()
+    }
+
     /// Parse a profile document, refusing one written by a newer client.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let profile: Profile =
@@ -216,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_computer_takes_the_patterns_of_the_one_it_continues() {
+    fn a_new_computer_continues_its_namesake_else_the_newest() {
         let of = |machine: &str, hostname: &str, saved_at: i64, pattern: Option<&str>| Profile {
             machine_id: Some(machine.into()),
             hostname: hostname.into(),
@@ -230,7 +265,10 @@ mod tests {
             of("desk", "desktop", 20, Some("desk")),
             of("me", "laptop", 30, None),
         ];
-        let saved = |hostname| saved_ignore_patterns(&profiles, Some("me"), hostname);
+        let saved = |hostname| {
+            let profile = continued_profile(&profiles, Some("me"), hostname);
+            profile.and_then(|p| p.ignore_patterns.clone())
+        };
         assert_eq!(
             saved("laptop").unwrap(),
             ["old"],
@@ -246,8 +284,48 @@ mod tests {
             of("old", "laptop", 10, None),
             of("desk", "desktop", 5, Some("desk")),
         ];
-        assert!(saved_ignore_patterns(&reset, Some("me"), "laptop").is_none());
-        assert!(saved_ignore_patterns(&[], None, "laptop").is_none());
+        let continued = continued_profile(&reset, Some("me"), "laptop").unwrap();
+        assert!(continued.ignore_patterns.is_none());
+        assert!(continued_profile(&[], None, "laptop").is_none());
+    }
+
+    #[test]
+    fn a_pin_moves_with_its_folder_and_one_without_a_folder_is_left_out() {
+        let folder = |uid: &str, path: &str| ProfileFolder {
+            remote_uid: uid.into(),
+            local_path: path.into(),
+            mode: MountMode::OnDemand,
+        };
+        let pin = |path: &str| ProfilePin {
+            uid: format!("vol~{path}"),
+            path: path.into(),
+            recursive: false,
+        };
+        let profile = Profile {
+            folders: vec![
+                folder("vol~docs", "/home/old/Docs"),
+                folder("vol~music", "/home/old/Music"),
+            ],
+            pins: vec![
+                pin("Work/plan.txt"),
+                pin("/home/old/Docs/a/b.txt"),
+                pin("/home/old/Docs"),
+                pin("/home/old/Docs2/c.txt"),
+                pin("/home/old/Music/d.ogg"),
+            ],
+            ..sample()
+        };
+        let set = profile.pins_for(&[("vol~docs".into(), "/home/new/Papers".into())]);
+        let paths: Vec<_> = set.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "Work/plan.txt",
+                "/home/new/Papers/a/b.txt",
+                "/home/new/Papers"
+            ]
+        );
+        assert_eq!(set[1].uid, "vol~/home/old/Docs/a/b.txt", "the same file");
     }
 
     #[test]

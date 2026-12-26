@@ -23,6 +23,8 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
   openSUSE as on Fedora.
 - **A release can be checked.** It has `SHA256SUMS`, a list of every crate in it, and a signed record of where each
   file was built ([Check a download](INSTALL.md#check-a-download), B65).
+- **A new computer keeps the same files available offline as the old one.** Restoring a computer's folders
+  now brings its offline files and folders too, and downloads them in the background.
 
 ### Fixed
 

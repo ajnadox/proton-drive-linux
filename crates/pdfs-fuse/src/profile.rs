@@ -6,6 +6,7 @@
 //! the profile is a convenience for a *future* machine, so failing to write it
 //! must not fail the folder add that triggered it.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -16,7 +17,7 @@ use pdfs_core::control::{ProfileBackupState, Response, RestorableFolder};
 use pdfs_core::mounts::MountMode;
 use pdfs_core::profile::{
     PROFILE_DIR_NAME, PROFILE_FILE_NAME, PROFILE_VERSION, Profile, ProfileFolder, ProfilePin,
-    is_profile_file_name, profile_file_name, saved_folder, saved_ignore_patterns,
+    continued_profile, is_profile_file_name, profile_file_name, saved_folder,
 };
 use pdfs_core::{CoreError, CoreResult};
 use proton_drive_rs::proton_sdk::ids::NodeUid;
@@ -127,19 +128,34 @@ impl Core {
         let device_root = super::parse_uid(&device.root_uid)
             .ok_or_else(|| CoreError::internal("invalid device root"))?;
         let children = self.devices().device_root_nodes(&device_root)?;
-        // Before a folder is attached, so its first pass goes by them. Not
-        // where folders are synced already: a pattern from elsewhere would
-        // change what those sync.
-        let patterns_problem = match own_backup && existing.is_empty() {
-            true => self.profile().restore_ignore_patterns(&device_root).err(),
-            false => None,
-        };
+        // Not where folders are synced already: a pattern from elsewhere would
+        // change what those sync, and the pins here are the user's own.
+        let mut problems = Vec::new();
+        let mut continued = None;
+        if own_backup && existing.is_empty() {
+            let (profile, unread) = self.profile().continued(&device_root);
+            continued = profile;
+            problems.extend(unread.map(|e| {
+                format!(
+                    "the ignore patterns and the files kept offline could not be restored, \
+                     check them: {}",
+                    e.message
+                )
+            }));
+        }
+        // Before a folder is attached, so its first pass goes by them.
+        if let Some(Err(e)) = continued.as_ref().map(restore_ignore_patterns) {
+            problems.push(format!(
+                "the ignore patterns could not be restored, check them in Preferences: {e}"
+            ));
+        }
         let reserved = crate::devices::sync_root_reserved();
         let mut roots: Vec<PathBuf> = existing
             .iter()
             .map(|f| PathBuf::from(&f.local_path))
             .collect();
         let mut restored = 0usize;
+        let mut on_demand: Vec<(String, PathBuf)> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         for item in items {
             if !children.iter().any(|node| {
@@ -199,6 +215,7 @@ impl Core {
             // mounts the FUSE session and handles the folder being busy — the
             // restore does not get its own copy of that logic.
             if mode == MountMode::OnDemand {
+                on_demand.push((item.remote_uid.clone(), local.clone()));
                 let _ = self.request_sync_folder_mode(id, "ondemand");
             }
             let _ = self.sync.tx.send(sync::SyncMsg::Reconcile(id));
@@ -206,6 +223,15 @@ impl Core {
             restored += 1;
         }
         let _ = self.sync.tx.send(sync::SyncMsg::Rewatch);
+
+        if let Some(profile) = &continued {
+            let failed = self.restore_pins(&profile.pins_for(&on_demand));
+            if failed > 0 {
+                problems.push(format!(
+                    "{failed} file(s) or folder(s) kept offline before could not be kept offline here"
+                ));
+            }
+        }
 
         // The reply is gone once the app has shown it; the log keeps why.
         for reason in &skipped {
@@ -215,9 +241,59 @@ impl Core {
         Ok(RestoreOutcome {
             restored,
             skipped,
-            patterns_problem: patterns_problem.map(|e| e.message),
+            problems,
         })
     }
+
+    /// Keep offline what the computer this one continues kept offline. The
+    /// keeper finds the files on Drive and downloads them. Returns how many
+    /// pins could not be recorded.
+    fn restore_pins(&self, pins: &[ProfilePin]) -> usize {
+        let here: HashSet<String> = self.cache.list_pins().into_iter().map(|p| p.uid).collect();
+        let (mut restored, mut failed) = (0usize, 0usize);
+        for pin in pins.iter().filter(|pin| !here.contains(&pin.uid)) {
+            let Some(uid) = parse_uid(&pin.uid) else {
+                failed += 1;
+                continue;
+            };
+            match self
+                .cache
+                .add_pin(&uid, Path::new(&pin.path), pin.recursive)
+            {
+                Ok(()) => {
+                    self.recheck_pinned(&uid);
+                    restored += 1;
+                }
+                Err(error) => {
+                    failed += 1;
+                    warn!(%uid, %error, "restoring a pin failed");
+                }
+            }
+        }
+        if restored > 0 {
+            info!(restored, "pins restored");
+        }
+        failed
+    }
+}
+
+/// Take over the ignore patterns of `continued`, unless this computer has
+/// patterns of its own. Without them the files left out there were synced here
+/// (`docs/BUGS.md` B382).
+///
+/// A failure does not stop the restore of the folders, but the user has to hear
+/// of it: files the other computer left out are synced here then.
+fn restore_ignore_patterns(continued: &Profile) -> pdfs_core::Result<()> {
+    let Some(saved) = &continued.ignore_patterns else {
+        return Ok(());
+    };
+    let dirs = pdfs_core::config::AppDirs::new()?;
+    if dirs.readable_config()?.ignore_patterns.is_some() {
+        return Ok(());
+    }
+    dirs.change_ignore_patterns(|list| *list = saved.clone())?;
+    info!(patterns = saved.len(), "ignore patterns restored");
+    Ok(())
 }
 
 /// Note how a save went. `due` is when the change it took was made, and
@@ -306,34 +382,22 @@ impl ProfileBackup {
         }
     }
 
-    /// Take over the ignore patterns of the computer this one continues, unless
-    /// it has patterns of its own. Without them the files left out there were
-    /// synced here (`docs/BUGS.md` B382).
+    /// The profile of the computer this one continues, if its backup under
+    /// `root_uid` holds one.
     ///
-    /// A failure does not stop the restore of the folders, but the user has to
-    /// hear of it: files the other computer left out are synced here then.
-    fn restore_ignore_patterns(&self, root_uid: &NodeUid) -> CoreResult<()> {
-        let settings = |e: pdfs_core::Error| CoreError::internal(e.to_string());
-        let dirs = pdfs_core::config::AppDirs::new().map_err(settings)?;
-        if dirs
-            .readable_config()
-            .map_err(settings)?
-            .ignore_patterns
-            .is_some()
-        {
-            return Ok(());
-        }
-        let (profiles, unread) = self.load_profiles(root_uid)?;
-        let machine_id = dirs.machine_id().ok();
-        let hostname = this_hostname();
-        if let Some(saved) = saved_ignore_patterns(&profiles, machine_id.as_deref(), &hostname) {
-            dirs.change_ignore_patterns(|list| *list = saved.to_vec())
-                .map_err(settings)?;
-            info!(patterns = saved.len(), "ignore patterns restored");
-        }
-        // The one that could not be read may be that of the computer this one
-        // continues.
-        unread.map_or(Ok(()), Err)
+    /// What cannot be read does not stop the restore of the folders, but comes
+    /// back as the error, since the user has to hear of it. It may be the very
+    /// profile this computer continues.
+    fn continued(&self, root_uid: &NodeUid) -> (Option<Profile>, Option<CoreError>) {
+        let (profiles, unread) = match self.load_profiles(root_uid) {
+            Ok(loaded) => loaded,
+            Err(e) => return (None, Some(e)),
+        };
+        let machine_id = pdfs_core::config::AppDirs::new()
+            .and_then(|dirs| dirs.machine_id())
+            .ok();
+        let continued = continued_profile(&profiles, machine_id.as_deref(), &this_hostname());
+        (continued.cloned(), unread)
     }
 
     /// The state of the backup, for `pdfs diagnose`.
@@ -774,8 +838,9 @@ fn profile_folders(folders: Vec<pdfs_store::db::StoredSyncFolder>) -> Vec<Profil
 pub(crate) struct RestoreOutcome {
     pub(crate) restored: usize,
     pub(crate) skipped: Vec<String>,
-    /// Why the ignore patterns of the backup could not be taken over, if so.
-    pub(crate) patterns_problem: Option<String>,
+    /// Why the ignore patterns or pins of the backup could not be taken over,
+    /// if so.
+    pub(crate) problems: Vec<String>,
 }
 
 impl RestoreOutcome {
@@ -793,15 +858,17 @@ impl RestoreOutcome {
     /// to be logged as a success, so nothing anywhere said that nothing would
     /// download (`docs/BUGS.md` B269).
     pub(crate) fn complete(&self) -> bool {
-        self.skipped.is_empty() && self.patterns_problem.is_none()
+        self.skipped.is_empty() && self.problems.is_empty()
     }
 
     /// What went wrong, in one line. Empty after a complete restore.
     pub(crate) fn problems(&self) -> String {
-        let patterns = self.patterns_problem.iter().map(|why| {
-            format!("the ignore patterns could not be restored, check them in Preferences: {why}")
-        });
-        let all: Vec<String> = self.skipped.iter().cloned().chain(patterns).collect();
+        let all: Vec<&str> = self
+            .skipped
+            .iter()
+            .chain(&self.problems)
+            .map(String::as_str)
+            .collect();
         all.join("; ")
     }
 
@@ -921,10 +988,12 @@ mod tests {
         let mut outcome = RestoreOutcome {
             restored: 2,
             skipped: Vec::new(),
-            patterns_problem: None,
+            problems: Vec::new(),
         };
         assert!(outcome.complete() && outcome.problems().is_empty());
-        outcome.patterns_problem = Some("no route to host".into());
+        outcome
+            .problems
+            .push("the ignore patterns could not be restored: no route to host".into());
         assert!(!outcome.complete());
         let Response::Error { message, .. } = outcome.into_reply() else {
             panic!("reported as complete");

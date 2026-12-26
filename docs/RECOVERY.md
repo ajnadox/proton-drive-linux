@@ -110,8 +110,9 @@ progress on **Sync → Overview** or with `pdfs sync list`.
 
 ### Step 4: Restore the rest by hand
 
-- **Available offline files.** The profile records them, but the restore does not apply them yet.
-  Mark them again in the app, or with `pdfs pin PATH`.
+- **Available offline files.** They come back with the folders and are downloaded in the background,
+  unless this machine already syncs a folder. One in a synced folder you left out is not kept. Then mark
+  them in the app, or with `pdfs pin PATH`.
 - **Ignore patterns.** They come back with the folders, unless this machine already syncs a folder or
   has patterns of its own. Then add them in **Preferences** or with `pdfs sync ignore add`.
 - **Preferences.** Set the cache limit, bandwidth limits, mountpoint and appearance again.
@@ -199,7 +200,6 @@ This section is for the curious and for anyone debugging a restore.
 
 | Gap | Effect |
 |---|---|
-| Pins are backed up but not restored | Mark files available offline again by hand |
 | No warning at shutdown or sign-out while changes are queued | Check `pdfs sync queue` before you retire a machine |
 | The full disaster drill (delete all local state, restore, compare byte for byte) has not been run against a live account | The individual steps are tested; the whole sequence is not |
 

@@ -26,8 +26,8 @@ use std::sync::Arc;
 
 use fuser::Errno;
 use parking_lot::Mutex;
-use pdfs_core::CoreResult;
 use pdfs_core::shutdown::Shutdown;
+use pdfs_core::{CoreError, CoreResult};
 use pdfs_store::cache::ContentCache;
 
 use super::link::Link;
@@ -40,6 +40,8 @@ const KEEPER_TICK: Duration = Duration::from_secs(1);
 /// again. It doubles on every failure, up to [`RETRY_MAX`].
 const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+/// How many folders up from a pinned node the keeper looks for one it knows.
+const MAX_DEPTH: usize = 256;
 
 /// What the keeper owes a check.
 #[derive(Debug, Default)]
@@ -74,6 +76,9 @@ pub(crate) trait KeeperHost: Send + Sync {
     /// Where `uid` is in the tree: its inode, its parent's, and whether it is
     /// a folder.
     fn locate(&self, uid: &NodeUid) -> Option<(u64, u64, bool)>;
+    /// The folder `uid` is in on Drive. `None` for a node that is gone, in the
+    /// trash, or at the top.
+    fn remote_parent(&self, uid: &NodeUid) -> CoreResult<Option<NodeUid>>;
     /// Every file under the folder at `ino`, listing what is not listed yet.
     fn pin_subtree_files(&self, ino: u64) -> CoreResult<Vec<u64>>;
     /// List the folder at `ino` again if its listing was dropped.
@@ -91,6 +96,15 @@ impl KeeperHost for Core {
             let e = st.entries.get(&ino)?;
             Some((ino, e.parent, e.node.is_folder()))
         })
+    }
+
+    fn remote_parent(&self, uid: &NodeUid) -> CoreResult<Option<NodeUid>> {
+        let nodes = self
+            .rt
+            .block_on(self.drive.enumerate_nodes(std::slice::from_ref(uid)))
+            .map_err(|e| CoreError::from_api(&e, "find a kept file's folder"))?;
+        let node = nodes.into_iter().next().filter(|node| !node.trashed);
+        Ok(node.and_then(|node| node.parent_uid))
     }
 
     fn pin_subtree_files(&self, ino: u64) -> CoreResult<Vec<u64>> {
@@ -159,6 +173,37 @@ impl PinKeeper {
         }
     }
 
+    /// Where the pinned node `uid` is in the tree. The tree holds only what was
+    /// listed, so on a computer that took its pins from another one's backup
+    /// the folders down to the node are listed first. `None` for a node that
+    /// is gone, or in no folder mounted here.
+    fn find(&self, uid: &NodeUid) -> CoreResult<Option<(u64, u64, bool)>> {
+        let mut below = Vec::new();
+        let mut at = uid.clone();
+        let mut found = loop {
+            if let Some(found) = self.host.locate(&at) {
+                break found;
+            }
+            if is_local_uid(&at) || below.len() >= MAX_DEPTH || self.shutdown.is_stopping() {
+                return Ok(None);
+            }
+            let Some(parent) = self.host.remote_parent(&at)? else {
+                return Ok(None);
+            };
+            below.push(std::mem::replace(&mut at, parent));
+        };
+        while let Some(next) = below.pop() {
+            self.host
+                .ensure_children(found.0)
+                .map_err(|e| CoreError::internal(format!("list a folder: {e:?}")))?;
+            match self.host.locate(&next) {
+                Some(child) => found = child,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(found))
+    }
+
     /// Download every file `work` covers whose cached copy is missing or
     /// stale. Returns what could not be checked or downloaded.
     fn keep_pins(&self, work: &PinWork) -> PinWork {
@@ -182,10 +227,17 @@ impl PinKeeper {
             if !self.cache.is_pinned(&uid) {
                 continue;
             }
-            let found = self.host.locate(&uid);
-            let Some((ino, parent, is_folder)) = found else {
-                debug!(%uid, "pin keeper: pinned node is not in the tree");
-                continue;
+            let (ino, parent, is_folder) = match self.find(&uid) {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    debug!(%uid, "pin keeper: pinned node is gone or in no mounted folder");
+                    continue;
+                }
+                Err(e) => {
+                    warn!(%uid, error = %e, "pin keeper: finding a pinned node failed");
+                    failed.nodes.insert(uid);
+                    continue;
+                }
             };
             if is_folder {
                 match self.host.pin_subtree_files(ino) {
