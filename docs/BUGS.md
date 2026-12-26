@@ -79,7 +79,6 @@ original wording.
 | [B263](#b263--a-mount-that-can-never-succeed-retries-every-5-s-and-tells-only-the-journal) | A mount that can never succeed retries every 5 s and tells only the journal | Errors no retry fixes back off like network errors |
 | [B259](#b259--the-sync-engine-can-die-or-hang-and-nothing-shows-it-until-a-restart) | The sync engine can die or hang, and nothing shows it until a restart | No pass deadline; the trigger in #53 is not known |
 | [B64](#b64--stable-publishing-lacks-data-safety-and-recovery-gates-crit-12) | Stable publishing lacks data-safety and recovery gates (CRIT-12) | Recovery approval before a release |
-| [B56](#b56--database-schema-version-parsing-fails-open-high-13) | Database schema version parsing fails open (HIGH-13) | Checking the tables against the version |
 | [B8](#b8--no-way-to-complete-a-captcha-so-a-gated-sign-in-is-unrecoverable) | No way to complete a CAPTCHA, so a gated sign-in is unrecoverable | Not tested against a real verification request |
 
 ### Fixed, not verified live
@@ -89,6 +88,7 @@ a live account since.
 
 | Entry | Title |
 |---|---|
+| [B56](#b56--database-schema-version-parsing-fails-open-high-13) | Database schema version parsing fails open (HIGH-13) |
 | [B414](#b414--a-slow-start-of-ffmpeg-turns-video-thumbnails-off) | A slow start of ffmpeg turns video thumbnails off |
 | [B413](#b413--a-thumbnail-just-made-is-made-again) | A thumbnail just made is made again |
 | [B417](#b417--what-is-written-while-a-conflict-copy-is-made-is-lost) | What is written while a conflict copy is made is lost |
@@ -11465,7 +11465,7 @@ fails in 3 of 3 runs without the fix and passes in 3 of 3 with it.
 
 ### B56 — Database schema version parsing fails open (HIGH-13)
 
-**Status:** Partly fixed — future, malformed and missing versions are refused; validating the schema itself remains open
+**Status:** Fixed (unverified)
 **Found:** 2026-07-22, 1.0 database audit
 **Where:** `crates/pdfs-core/src/db/migrations.rs`, `Db::migrate`
 
@@ -11488,8 +11488,17 @@ database holding only `schema_version = 'abc'` opened and was migrated from the 
 **Released schemas (2026-12-25).** No migration a release has shipped was changed later, compared over every
 release tag up to 4.4. So a database of any release has the tables that the migrations up to its version
 make. `a_released_migration_is_never_changed` keeps it that way. Upgrades are tested from a database 2.8.2
-wrote and from V16, V17, V35 and V40 fixtures, not from every version.
-Left: checking, as a database opens, that its tables match its version.
+wrote and from V16, V17, V35 and V40 fixtures.
+
+**The tables (2026-12-26).** A database that lacks a table or column its version has is refused as it opens,
+and the error names what is missing (`check_tables`). Before, it opened, and failed at the first query of what
+was missing, with the mount up. The check runs after the migrations and before they are committed, so a refused
+database is left as it was. More tables or columns than the version has are no reason to refuse. The tables are
+listed in `crates/pdfs-store/src/db/tables.txt`, which `the_listed_tables_are_what_the_migrations_make` holds to
+the migrations.
+
+Tests: `refuses_a_database_without_a_table_or_column_its_version_has`, which failed on `main`, and
+`a_database_of_every_version_upgrades_to_what_a_new_one_is`, which upgrades an empty database of each version.
 
 ---
 

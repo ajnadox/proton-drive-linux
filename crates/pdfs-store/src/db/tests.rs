@@ -2389,6 +2389,50 @@ fn migration_v17_adds_share_access_to_a_v16_fixture() {
     let _ = std::fs::remove_file(path);
 }
 
+/// An empty database at `path` as a release with schema `version` made it.
+/// Released migrations are never changed, so they still make it.
+fn database_of_version(path: &Path, version: i64) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.pragma_update(None, "synchronous", "OFF").unwrap();
+    conn.execute_batch(migrations::SYNC_STATE).unwrap();
+    Db::upgrade(&conn, 1..=version).unwrap();
+    conn.execute(
+        "INSERT INTO sync_state VALUES ('schema_version', ?1)",
+        [version.to_string()],
+    )
+    .unwrap();
+    conn
+}
+
+/// B56: a database of any version ends up with the tables, columns, indexes
+/// and triggers a new one has.
+#[test]
+fn a_database_of_every_version_upgrades_to_what_a_new_one_is() {
+    let made = |path: &Path| -> Vec<String> {
+        let db = Db::open(path).unwrap();
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.type || ' ' || m.name || ' ' || IFNULL(c.name, '')
+                 FROM sqlite_master m LEFT JOIN pragma_table_info(m.name) c
+                 WHERE m.name NOT LIKE 'sqlite_%' ORDER BY 1",
+            )?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+    };
+    let dir = std::env::temp_dir().join(format!("pdfs-db-every-version-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let new = made(&dir.join("new.db"));
+    for version in 1..SCHEMA_VERSION {
+        let path = dir.join(format!("v{version}.db"));
+        drop(database_of_version(&path, version));
+        assert_eq!(made(&path), new, "from version {version}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn migration_v18_projects_v17_sync_folders_and_cascades_deletes() {
     let path = std::env::temp_dir().join(format!(
@@ -2400,55 +2444,14 @@ fn migration_v18_projects_v17_sync_folders_and_cascades_deletes() {
             .as_nanos()
     ));
     {
-        // Pin the released V17 shape that V18 reads instead of deriving a
-        // fixture from today's head schema and dropping newer objects.
-        let conn = rusqlite::Connection::open(&path).unwrap();
+        let conn = database_of_version(&path, 17);
         conn.execute_batch(
-            "CREATE TABLE sync_state (key TEXT PRIMARY KEY, value TEXT);
-             INSERT INTO sync_state VALUES ('schema_version', '17');
-             INSERT INTO sync_state VALUES ('fixture_value', 'survives');
-             CREATE TABLE sync_folder (
-               id              INTEGER PRIMARY KEY,
-               local_path      TEXT NOT NULL UNIQUE,
-               remote_uid      TEXT NOT NULL,
-               remote_share_id TEXT NOT NULL,
-               mode            TEXT NOT NULL DEFAULT 'mirror',
-               state           TEXT NOT NULL DEFAULT 'idle',
-               last_sync       INTEGER NOT NULL DEFAULT 0,
-               pending_mode    TEXT
-             );
-             CREATE TABLE sync_entry (
-               folder_id   INTEGER NOT NULL,
-               rel_path    TEXT NOT NULL,
-               remote_uid  TEXT,
-               local_mtime INTEGER NOT NULL DEFAULT 0,
-               local_size  INTEGER NOT NULL DEFAULT 0,
-               remote_hash TEXT,
-               remote_rev  TEXT,
-               PRIMARY KEY (folder_id, rel_path)
-             );
+            "INSERT INTO sync_state VALUES ('fixture_value', 'survives');
              INSERT INTO sync_folder
                (id, local_path, remote_uid, remote_share_id, mode, state, last_sync)
              VALUES
                (41, '/home/me/Existing', 'vol~existing', 'share-existing',
-                'ondemand', 'syncing', 123);
-             -- The timeline as V17 held it: later migrations add columns to it,
-             -- so a fixture without it isn't a database any release produced.
-             CREATE TABLE photos (
-               uid          TEXT PRIMARY KEY,
-               capture_time INTEGER NOT NULL,
-               name         TEXT,
-               ratio        REAL,
-               thumb_state  INTEGER NOT NULL DEFAULT 0,
-               seq          INTEGER NOT NULL,
-               media_type   TEXT,
-               kind         INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE TABLE share_access (
-               root_uid TEXT PRIMARY KEY,
-               access   TEXT NOT NULL
-                        CHECK (access IN ('owner', 'editor', 'viewer', 'unknown'))
-             );",
+                'ondemand', 'syncing', 123);",
         )
         .unwrap();
     }
@@ -2705,6 +2708,61 @@ fn refuses_a_malformed_or_missing_schema_version_without_touching_it() {
             "{name}: a failed open must not change the database"
         );
         drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// B56: the list a database is checked against as it opens.
+#[test]
+fn the_listed_tables_are_what_the_migrations_make() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(migrations::SYNC_STATE).unwrap();
+    Db::upgrade(&conn, 1..=SCHEMA_VERSION).unwrap();
+    let made: String = migrations::tables(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|(table, columns)| format!("{table} {}\n", columns.join(" ")))
+        .collect();
+    assert_eq!(
+        migrations::TABLES,
+        made,
+        "a migration changed the tables: tables.txt should be\n{made}"
+    );
+}
+
+/// B56: a database whose version is right and whose tables are not opened, and
+/// failed at the first query of what was missing.
+#[test]
+fn refuses_a_database_without_a_table_or_column_its_version_has() {
+    let cases = [
+        ("table", "DROP TABLE pins", "without pins;"),
+        (
+            "column",
+            "ALTER TABLE pending_op DROP COLUMN sent_to",
+            "pending_op.sent_to",
+        ),
+    ];
+    for (name, damage, missing) in cases {
+        let path =
+            std::env::temp_dir().join(format!("pdfs-db-no-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        drop(Db::open(&path).unwrap());
+        drop(Db::open(&path).unwrap());
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        // A table more than the version has is no reason to refuse.
+        conn.execute_batch("CREATE TABLE more (a TEXT)").unwrap();
+        drop(conn);
+        drop(Db::open(&path).unwrap());
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(damage).unwrap();
+        drop(conn);
+        let err = match Db::open(&path) {
+            Ok(_) => panic!("{name}: an incomplete database was opened"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains(missing), "{name}: {err}");
         let _ = std::fs::remove_file(path);
     }
 }
