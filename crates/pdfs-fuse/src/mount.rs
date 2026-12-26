@@ -471,6 +471,8 @@ pub(super) fn spawn_session(
         .notifier
         .set(KernelChannel::new(session.notifier(), core.root_ino()));
     core.session.session_live.store(true, Ordering::Release);
+    // The pins in this folder could not be found before it was in the tree.
+    core.recheck_all_pins();
     Ok(session)
 }
 

@@ -16,14 +16,20 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 - **Debian and Ubuntu get updates through apt.** The `.deb` from the release page now adds the
   project's apt source and signing key. Install it once, and `apt upgrade` or the system's
   updater brings each new release. `apt purge` removes the source with the package.
+- **ARM64 packages.** Every release also has `.deb`, `.rpm`, `.tar.gz` and AppImage builds for
+  aarch64, for ARM laptops, Raspberry Pi and Asahi Linux.
 - **openSUSE packages.** Tumbleweed and Leap 16 get the client from the COPR repository, and updates with
   `zypper update`. The RPM spec names its build dependencies by their pkg-config names, so it builds on
   openSUSE as on Fedora.
 - **A release can be checked.** It has `SHA256SUMS`, a list of every crate in it, and a signed record of where each
   file was built ([Check a download](INSTALL.md#check-a-download), B65).
+- **A new computer keeps the same files available offline as the old one.** Restoring a computer's folders
+  now brings its offline files and folders too, and downloads them in the background.
 
 ### Fixed
 
+- **A damaged database is refused at start** when a table or column is missing, with an error that says which.
+  It used to open and fail later (B56).
 - **The client builds on musl**, which Alpine Linux uses.
 - **Video thumbnails** no longer download a video twice when the app asks again just as one is made (B413), and
   no longer stay off until a restart when ffmpeg was slow to start (B414).
