@@ -13,6 +13,8 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Added
 
+- **A Flatpak.** Distributions without a package can install the client from the project's Flatpak repository,
+  on x86_64 and ARM64. `flatpak update` or the software center brings each new release (#422).
 - **Debian and Ubuntu get updates through apt.** The `.deb` from the release page now adds the
   project's apt source and signing key. Install it once, and `apt upgrade` or the system's
   updater brings each new release. `apt purge` removes the source with the package.
