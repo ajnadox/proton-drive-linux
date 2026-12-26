@@ -16,10 +16,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: fedora:44
-            install: dnf install -y
           - image: opensuse/tumbleweed
             install: zypper --non-interactive install --no-recommends --allow-unsigned-rpm
+          - image: opensuse/leap:16.0
+            install: zypper --non-interactive install --no-recommends --allow-unsigned-rpm
+          - image: mageia:10
+            install: dnf install -y --nogpgcheck
+          - image: openmandriva/cooker
+            install: dnf install -y --nogpgcheck
     env:
       VERSION: 4.4.0
     steps:
@@ -40,3 +44,21 @@ jobs:
           ${{ matrix.install }} ~/rpmbuild/RPMS/*/*.rpm
           pdfs --version
           rpm -q --whatrequires fuse3 >/dev/null || true
+
+  source:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: alpine:latest
+            setup: apk add rust cargo pkgconf fuse3-dev gtk4.0-dev libadwaita-dev libsecret-dev dbus-dev glib-dev webkitgtk-6.0-dev gettext git build-base
+          - image: ghcr.io/void-linux/void-glibc:latest
+            setup: xbps-install -Syu xbps; xbps-install -Sy rust cargo pkgconf fuse3-devel gtk4-devel libadwaita-devel libsecret-devel dbus-devel glib-devel libwebkitgtk60-devel gettext git base-devel
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/fetch-basemap.sh
+      - name: Build and run
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "${{ matrix.image }}" sh -ec '${{ matrix.setup }}; git config --global --add safe.directory /src; cargo build --release --locked --workspace --bins; for p in pdfs pdfs-app pdfs-tray pdfs-prompt; do test -x target/release/$p; done; target/release/pdfs --version'
