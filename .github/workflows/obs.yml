@@ -1,0 +1,91 @@
+name: OBS
+
+on:
+  # Called by release.yml once the GitHub release and its assets exist: the
+  # package on the Open Build Service gets the spec and the three sources it
+  # names, since OBS builds without network.
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+    secrets:
+      OBS_USER:
+        required: true
+      OBS_PASSWORD:
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release to build, such as 4.5.0. It must already have its vendor tarball.'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: obs
+  cancel-in-progress: false
+
+jobs:
+  commit:
+    name: Commit to OBS
+    runs-on: ubuntu-24.04
+    container: opensuse/tumbleweed
+    env:
+      VERSION: ${{ inputs.version }}
+      # The project on build.opensuse.org, a repository variable; see
+      # packaging/obs/README.md.
+      OBS_PROJECT: ${{ vars.OBS_PROJECT }}
+      OBS_PACKAGE: proton-drive-linux
+
+    steps:
+      - name: Install osc
+        run: zypper --non-interactive install --no-recommends osc rpm-build curl git tar
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure OBS access
+        env:
+          OBS_USER: ${{ secrets.OBS_USER }}
+          OBS_PASSWORD: ${{ secrets.OBS_PASSWORD }}
+        run: |
+          install -d -m700 ~/.config/osc
+          cat > ~/.config/osc/oscrc <<RC
+          [general]
+          apiurl = https://api.opensuse.org
+          [https://api.opensuse.org]
+          user = $OBS_USER
+          pass = $OBS_PASSWORD
+          credentials_mgr_class = osc.credentials.PlaintextConfigFileCredentialsManager
+          RC
+          chmod 600 ~/.config/osc/oscrc
+
+      # As copr.yml: the version is written into the spec, and the sources it
+      # names are fetched next to it.
+      - name: Commit the spec and its sources
+        run: |
+          version="${VERSION#v}"
+          spec=packaging/proton-drive-linux.spec
+          sed -i -E "s/^(%\{!\?version: %global version )[^}]*\}/\1${version}}/" "$spec"
+          grep -qF "%global version ${version}}" "$spec"
+          osc checkout "$OBS_PROJECT" "$OBS_PACKAGE" -o pkg
+          rm -f pkg/*.spec pkg/*.tar.gz pkg/*.tar.xz pkg/*.pmtiles
+          cp "$spec" pkg/
+          for url in $(rpmspec -P "$spec" | sed -n 's/^Source[0-9]*: *//p'); do
+            name="${url##*#/}"
+            [ "$name" != "$url" ] || name="${url##*/}"
+            curl -fsSL --retry 3 -o "pkg/$name" "${url%%#*}"
+          done
+          cd pkg
+          osc addremove
+          osc commit -m "Release $version"
+
+      # Waits for the builds, so a failed build fails this job.
+      - name: Wait for the builds
+        run: |
+          cd pkg
+          osc results --watch
+          ! osc results | grep -E 'failed|unresolvable|broken'

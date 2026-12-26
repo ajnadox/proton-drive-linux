@@ -18,25 +18,22 @@ impl Core {
         // Snapshot the listing, then drop the lock before touching the on-disk
         // pin registry so a slow disk read doesn't block FUSE metadata ops.
         let rows: Vec<(String, bool, u64, i64, NodeUid, u64)> = {
-            let st = self.state();
-            st.children
-                .get(&ino)
-                .map(|kids| {
-                    kids.iter()
-                        .filter_map(|&k| st.entries.get(&k).map(|e| (k, e)))
-                        .map(|(k, e)| {
-                            (
-                                e.node.name.clone(),
-                                e.node.is_folder(),
-                                node_size(&e.node),
-                                e.node.modification_time,
-                                e.uid.clone(),
-                                k,
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+            self.listed(ino, |st, kids| {
+                kids.iter()
+                    .filter_map(|&k| st.entries.get(&k).map(|e| (k, e)))
+                    .map(|(k, e)| {
+                        (
+                            e.node.name.clone(),
+                            e.node.is_folder(),
+                            node_size(&e.node),
+                            e.node.modification_time,
+                            e.uid.clone(),
+                            k,
+                        )
+                    })
+                    .collect()
+            })
+            .map_err(|e| self.errno_error(e, "enumerate"))?
         };
         let issues = self.db.node_issues().unwrap_or_default();
         Ok(rows
@@ -197,10 +194,9 @@ impl Core {
     }
 
     /// Rename a file or folder to `new_name`. `rel` is mountpoint-relative.
-    /// Mirrors the FUSE `rename` write path: queued whenever the mount queues
-    /// ([`Core::queue_relocation`]), otherwise renamed on the remote, then
-    /// moved to its new name in every mount with the parent listing dropped
-    /// so the next `ListDir` re-enumerates.
+    /// Queued, as a rename through the mount is ([`Core::queue_relocation`]):
+    /// sent straight to Drive, it could overtake a change the node already has
+    /// queued, which would then undo it (`docs/BUGS.md` B149).
     pub(super) fn rename(&self, rel: &Path, new_name: &str) -> CoreResult<String> {
         if new_name.is_empty() || new_name.contains('/') {
             return Err(CoreError::invalid(format!("invalid name: {new_name:?}")));
@@ -214,34 +210,15 @@ impl Core {
             &old_parent_uid,
         )
         .map_err(|error| self.errno_error(error, "rename access"))?;
-        if self.queues_relocation(&uid, &old_parent_uid) {
-            self.queue_relocation(
-                ino,
-                &uid,
-                &old_parent_uid,
-                &old_parent_uid,
-                &rel.with_file_name(new_name),
-                new_name,
-            )?;
-            return Ok(new_name.to_string());
-        }
-        self.rename_remote(&uid, new_name)
-            .map_err(|e| CoreError::from_api(&e, "rename"))?;
-        self.relocate_everywhere(&uid, &old_parent_uid, new_name);
-        self.invalidate_parent_listing(rel);
+        self.queue_relocation(
+            ino,
+            &uid,
+            &old_parent_uid,
+            &old_parent_uid,
+            &rel.with_file_name(new_name),
+            new_name,
+        )?;
         Ok(new_name.to_string())
-    }
-
-    /// Whether a rename or move asked for over the control socket goes
-    /// through the queue. It does whenever the same change through the mount
-    /// would, and whenever the node has anything queued: sent straight to
-    /// Drive, it would land first, and the queued change landing after it
-    /// would undo it (`docs/BUGS.md` B149).
-    pub(super) fn queues_relocation(&self, uid: &NodeUid, new_parent_uid: &NodeUid) -> bool {
-        !self.sends_inline()
-            || is_local_uid(uid)
-            || is_local_uid(new_parent_uid)
-            || self.db.has_any_op(&uid.to_string()).unwrap_or(true)
     }
 
     /// Queue renaming or moving the node at `ino` to `dest`, whose last
@@ -383,7 +360,7 @@ impl Core {
             let Some(mut node) = node else {
                 return Ok(());
             };
-            node.name = name.to_string();
+            pdfs_drive::rename_node_to(&mut node, name);
             node.parent_uid = Some(new_parent.clone());
             self.db.upsert_node(&node)
         });
@@ -413,10 +390,7 @@ impl Core {
     }
 
     /// Move a file or folder into the folder at `new_parent_rel`. Both paths are
-    /// mountpoint-relative. Queued whenever the mount queues
-    /// ([`Core::queue_relocation`]); otherwise moved on the remote, then in
-    /// every mount, with both listings invalidated so each re-enumerates on
-    /// next access.
+    /// mountpoint-relative. Queued, like [`Core::rename`].
     pub(super) fn move_to(&self, rel: &Path, new_parent_rel: &Path) -> CoreResult<String> {
         let (ino, uid) = self.resolve(rel)?;
         let old_parent_uid = self.source_parent_uid(ino, rel)?;
@@ -436,25 +410,17 @@ impl Core {
             .get(&ino)
             .map(|entry| entry.node.name.clone())
             .unwrap_or_default();
-        if self.queues_relocation(&uid, &new_parent_uid) {
-            if self.state().is_ancestor_of(ino, pino) {
-                return Err(CoreError::invalid("cannot move a folder into itself"));
-            }
-            self.queue_relocation(
-                ino,
-                &uid,
-                &old_parent_uid,
-                &new_parent_uid,
-                &new_parent_rel.join(&name),
-                &name,
-            )?;
-            return Ok(name);
+        if self.state().is_ancestor_of(ino, pino) {
+            return Err(CoreError::invalid("cannot move a folder into itself"));
         }
-        self.move_remote(&uid, &new_parent_uid)
-            .map_err(|e| CoreError::from_api(&e, "move"))?;
-        self.relocate_everywhere(&uid, &new_parent_uid, &name);
-        self.invalidate_parent_listing(rel);
-        self.state().invalidate_listing(pino);
+        self.queue_relocation(
+            ino,
+            &uid,
+            &old_parent_uid,
+            &new_parent_uid,
+            &new_parent_rel.join(&name),
+            &name,
+        )?;
         Ok(name)
     }
 
@@ -672,56 +638,7 @@ impl Core {
         } else {
             uid
         };
-        // Local-first or offline: queue the trash and the rename that follows.
-        if !self.sends_inline() {
-            return self.queue_trash(uid, name, open);
-        }
-        if self.has_pending_moves_out_of(uid)? {
-            return Err(Errno::EBUSY);
-        }
-        self.require_uid_writable(uid)?;
-        if let Err(e) = self
-            .block_on_bounded(self.drive.trash_nodes(std::slice::from_ref(uid)))
-            .and_then(batch::into_unit)
-        {
-            if self.lost_link(&e, "trash a replaced node") {
-                return self.queue_trash(uid, name, open);
-            }
-            error!(%uid, name, error = %e, "trashing the node a rename replaces failed");
-            self.log_activity(ActivityKind::Trash, name, e.to_string(), false);
-            return Err(Errno::EIO);
-        }
-        // The node was trashed on the server; withdraw it from every inode
-        // space that had it, not only the mount the rename came through.
-        let open_now = self.is_open_anywhere(uid);
-        self.for_each_state(|st| {
-            st.forget_or_unlink(uid);
-        });
-        self.writes.hide(uid);
-        if open_now {
-            if let Err(error) = self.withdraw_queued_ops(uid) {
-                error!(%uid, "remote replacement landed but queued-op cleanup failed");
-                return Err(error);
-            }
-        } else {
-            if let Err(error) = self.discard_queued_ops(uid) {
-                error!(%uid, "remote replacement landed but queued-op cleanup failed");
-                return Err(error);
-            }
-            self.cache.evict(uid);
-            self.evict_reader(uid);
-        }
-        self.invalidate_trash();
-        // The node is recoverable from the trash, but only if the user knows it
-        // went there — a rename is not an operation anyone expects to trash
-        // something, so this is the only record that it happened.
-        self.log_activity(
-            ActivityKind::Trash,
-            name,
-            "replaced by a rename from the mount",
-            true,
-        );
-        Ok(())
+        self.queue_trash(uid, name, open)
     }
 
     /// Whether any mount holds an open handle on `uid`.
@@ -753,11 +670,19 @@ impl Core {
             warn!(%uid, name, "a rename failed after discarding a queued node it replaced");
             return;
         }
-        match self
-            .rt
-            .block_on(self.drive.restore_nodes(std::slice::from_ref(uid)))
-            .and_then(batch::into_unit)
-        {
+        // Its trash is still queued unless the drain already sent it: Drive has
+        // nothing to restore, and the trash must not go out later.
+        let restored = match self.db.has_any_op(&uid.to_string()) {
+            Ok(true) => self
+                .discard_queued_ops(uid)
+                .map_err(|errno| format!("withdrawing its queued trash failed: {errno:?}")),
+            _ => self
+                .rt
+                .block_on(self.drive.restore_nodes(std::slice::from_ref(uid)))
+                .and_then(batch::into_unit)
+                .map_err(|error| error.to_string()),
+        };
+        match restored {
             Ok(()) => {
                 self.writes.unhide(uid);
                 self.for_each_mount(|st, notify| {
@@ -781,19 +706,27 @@ impl Core {
     /// [`CtlRequest::Refresh`] with a [`RefreshScope::Dir`] scope.
     pub(super) fn refresh_dir(&self, rel: &Path) -> CoreResult<()> {
         let (ino, _uid) = self.resolve(rel)?;
-        self.state().invalidate_listing(ino);
+        // Dropping the listing alone left the kernel serving the folder's
+        // entries and their sizes for up to `TTL`: a lookup of a name it knew
+        // never reached the daemon, so a refresh did not show a new revision
+        // until the entry expired (the account run's restore case waited
+        // 25 s). The entries go too, and their next lookup lists the folder.
+        self.for_each_mount(|st, notify| {
+            let names: Vec<String> = st
+                .children
+                .get(&ino)
+                .into_iter()
+                .flatten()
+                .filter_map(|child| st.entries.get(child))
+                .map(|entry| entry.node.name.clone())
+                .collect();
+            st.invalidate_listing(ino);
+            notify.inval_inode(ino);
+            for name in names {
+                notify.inval_entry(ino, name);
+            }
+        });
         Ok(())
-    }
-
-    /// Parse wire uids (`volume~link`) into [`NodeUid`]s, rejecting the whole
-    /// batch if any is malformed — a partial trash mutation is worse than none.
-    pub(super) fn parse_uids(uids: &[String]) -> CoreResult<Vec<NodeUid>> {
-        if uids.is_empty() {
-            return Err(CoreError::invalid("no nodes given"));
-        }
-        uids.iter()
-            .map(|u| parse_uid(u).ok_or_else(|| CoreError::invalid(format!("invalid uid: {u}"))))
-            .collect()
     }
 
     /// Forget every trace of nodes that no longer exist anywhere: their inode and

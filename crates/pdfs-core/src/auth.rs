@@ -214,9 +214,16 @@ fn resume_config(stored: &StoredSession) -> Result<Resumed> {
 }
 
 /// Run `op` on the session's keyring entry.
-fn with_keyring<T>(op: impl Fn(&Entry) -> keyring_core::Result<T>) -> Result<T> {
+fn with_keyring<T: Send + 'static>(
+    op: impl Fn(&Entry) -> keyring_core::Result<T> + Send + 'static,
+) -> Result<T> {
     Ok(keyring().with_entry(KEYRING_USER, op)?)
 }
+
+/// How long a keyring call waits for the user to answer the unlock prompt
+/// before it fails as locked. Long enough to type a password.
+#[cfg(not(test))]
+const KEYRING_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The process's keyring, connected on first use.
 ///
@@ -224,12 +231,21 @@ fn with_keyring<T>(op: impl Fn(&Entry) -> keyring_core::Result<T>) -> Result<T> 
 /// (a restarted provider forgets the session, `docs/BUGS.md` B285), the call
 /// reconnects and is made once more. A changed session replaces its item
 /// instead of editing it (B291). Both live in `proton-auth-rs`.
+///
+/// A locked keyring is unlocked with a prompt that gives up after
+/// [`KEYRING_PROMPT_TIMEOUT`]. Without it, the prompt waited for an answer as
+/// long as the process ran, and a daemon that found the keyring locked never
+/// started, or never exited (B341).
+/// Each call runs on its own thread and is given up 15 s after that, so a
+/// provider that restarts locked while it is asked cannot hold the process
+/// either (B344).
 fn keyring() -> &'static KeyringStore {
     static STORE: std::sync::OnceLock<KeyringStore> = std::sync::OnceLock::new();
     STORE.get_or_init(|| {
         #[cfg(not(test))]
         {
             KeyringStore::new(crate::config::keyring_service())
+                .prompt_timeout(KEYRING_PROMPT_TIMEOUT)
         }
         #[cfg(test)]
         {
@@ -1484,10 +1500,10 @@ WO4BAMcm1u02t4VKw++ttECPt+HUgPUq5pqQWe5Q2cW4TMsE
     }
 
     /// Run `op` on the entry `service`/`user` of the real Secret Service.
-    fn with_keyring_entry<T>(
+    fn with_keyring_entry<T: Send + 'static>(
         store: &KeyringStore,
         user: &str,
-        op: impl Fn(&Entry) -> keyring_core::Result<T>,
+        op: impl Fn(&Entry) -> keyring_core::Result<T> + Send + 'static,
     ) -> Result<T> {
         Ok(store.with_entry(user, op)?)
     }

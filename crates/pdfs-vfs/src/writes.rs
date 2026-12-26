@@ -55,11 +55,6 @@ pub struct WriteState {
     /// Shared across forks like `pending`: the drain that records the change and
     /// the event task that consumes the echo are both per-daemon.
     self_changes: Arc<Mutex<HashMap<NodeUid, SelfChange>>>,
-    /// Nodes an unlink is trashing on Drive itself, from before the trash is
-    /// sent until their queued write is dropped ([`Trashing`]). A drain that
-    /// finds one trashed waits for the unlink instead of keeping the write as
-    /// a conflict copy (`docs/BUGS.md` B134).
-    trashing: Arc<Mutex<HashSet<NodeUid>>>,
     /// How many creates have landed: counted once a create's row has its real
     /// uid, before the tree has it. A listing that read the queue before a
     /// landing may hold the stand-in the landing retired ([`WriteState::landings`]).
@@ -88,7 +83,6 @@ impl WriteState {
             pending: Arc::new(Mutex::new(HashMap::new())),
             hidden: Arc::new(Mutex::new(HashSet::new())),
             self_changes: Arc::new(Mutex::new(HashMap::new())),
-            trashing: Arc::new(Mutex::new(HashSet::new())),
             landings: Arc::new(AtomicU64::new(0)),
             sealed: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -107,6 +101,21 @@ impl WriteState {
         );
     }
 
+    /// Lay what this mount knows and Drive may not list yet over `nodes`: a
+    /// revision sealed moments ago ([`WriteState::lay_sealed_over`], B334), then
+    /// the size of a queued write. A node from Drive, or from its DB row,
+    /// carries the size of the revision Drive holds, which for a file with a
+    /// write still queued is the size before it, often 0 for a file created
+    /// moments ago. A file that stats as 0 bytes is one the kernel never reads
+    /// (`docs/BUGS.md` B11).
+    pub fn stamp_listed(&self, nodes: &mut [Node]) {
+        self.lay_sealed_over(nodes);
+        let sizes = self.queued_sizes();
+        if !sizes.is_empty() {
+            crate::nodes::apply_pending_sizes(nodes, &sizes);
+        }
+    }
+
     /// Stop laying the revision this mount sealed over listings of `uid`: its
     /// content was replaced another way, as by a restore.
     pub fn forget_sealed(&self, uid: &NodeUid) {
@@ -115,9 +124,10 @@ impl WriteState {
 
     /// Put the revision this mount sealed over a listed file that still shows
     /// the revision it replaced, or none, within [`SEALED_LISTING_WAIT`] of
-    /// sealing it. A file listed at the sealed revision, or at one this mount
-    /// does not know (another device's), is left as listed, and forgotten
-    /// here.
+    /// sealing it. A file listed at the sealed revision is left as listed,
+    /// and the note kept: Drive can answer the next listing with the older
+    /// revision again. A file listed at a revision this mount does not know
+    /// (another device's) is left as listed, and forgotten here.
     pub fn lay_sealed_over(&self, nodes: &mut [Node]) {
         let mut sealed = self.sealed.lock();
         if sealed.is_empty() {
@@ -132,6 +142,9 @@ impl WriteState {
                 continue;
             }
             let listed = node_revision_id(node);
+            if listed.is_some() && listed == node_revision_id(&ours.node) {
+                continue;
+            }
             if listed.is_none() || listed == ours.replaced {
                 node.kind = ours.node.kind.clone();
                 node.modification_time = ours.node.modification_time;
@@ -139,21 +152,6 @@ impl WriteState {
                 sealed.remove(&node.uid);
             }
         }
-    }
-
-    /// Mark `uid` as being trashed by an unlink until the guard drops.
-    pub fn begin_trash(&self, uid: &NodeUid) -> Trashing {
-        self.trashing.lock().insert(uid.clone());
-        Trashing {
-            nodes: self.trashing.clone(),
-            uid: uid.clone(),
-        }
-    }
-
-    /// Whether an unlink is trashing `uid` on Drive and has not yet dropped
-    /// its queued write.
-    pub fn is_trashing(&self, uid: &NodeUid) -> bool {
-        self.trashing.lock().contains(uid)
     }
 
     /// Count a create that has landed: its row has its real uid now.
@@ -225,6 +223,11 @@ impl WriteState {
     /// still returns them.
     pub fn hidden(&self) -> HashSet<NodeUid> {
         self.hidden.lock().clone()
+    }
+
+    /// Whether `uid` was removed here.
+    pub fn is_hidden(&self, uid: &NodeUid) -> bool {
+        self.hidden.lock().contains(uid)
     }
 
     /// Leave `uid` out of listings from now on: it was removed here.
@@ -306,19 +309,6 @@ pub(crate) fn take_self_change(
     true
 }
 
-/// A node in [`WriteState`]'s trashing set while this lives
-/// ([`WriteState::begin_trash`]).
-pub struct Trashing {
-    nodes: Arc<Mutex<HashSet<NodeUid>>>,
-    uid: NodeUid,
-}
-
-impl Drop for Trashing {
-    fn drop(&mut self) {
-        self.nodes.lock().remove(&self.uid);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,12 +383,14 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_that_caught_up_forgets_the_sealed_revision() {
+    fn a_listing_behind_one_that_caught_up_still_gets_the_sealed_revision() {
         let writes = WriteState::new();
         writes.note_sealed(&file_at("f", Some("r2"), 18), Some("r1".into()));
-        let mut nodes = vec![file_at("f", Some("r2"), 18)];
-        writes.lay_sealed_over(&mut nodes);
-        assert!(writes.sealed.lock().is_empty());
+        let mut caught_up = vec![file_at("f", Some("r2"), 18)];
+        writes.lay_sealed_over(&mut caught_up);
+        let mut behind = vec![file_at("f", Some("r1"), 5)];
+        writes.lay_sealed_over(&mut behind);
+        assert_eq!(listed_size(&behind[0]), Some(18));
     }
 
     /// An event feed carries no revision id, so the only thing that tells a

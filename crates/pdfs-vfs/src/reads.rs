@@ -13,7 +13,7 @@
 //! [`ReadsHost`]. What it keeps between reads lives in [`ReadState`], which
 //! the host owns and shares across every mount.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::future::Future;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use pdfs_core::transfers::TransferRegistry;
 use pdfs_drive::{DriveApi, RevisionRead, parse_uid};
 use pdfs_store::cache::{BlockGeometry, BlockSpan, ContentCache};
 use proton_drive_rs::proton_sdk::error::ProtonError;
@@ -56,6 +57,11 @@ const PREFETCH_MAX: u64 = 8;
 /// Window a sequential read starts at, and returns to after a seek.
 const PREFETCH_MIN: u64 = 2;
 
+/// How many blocks behind the cursor a read may start and still belong to the
+/// sequential reader: the block it is in, and the one before, because workers
+/// serve the kernel's read-ahead of one file out of order.
+const PREFETCH_REORDER: u64 = 2;
+
 /// Largest file `Reads::repair_block` will pull down whole to work around a
 /// revision whose block table understates it. Past this a single read would cost
 /// gigabytes of download, so the read fails instead and says to pin the file.
@@ -81,9 +87,19 @@ pub const READ_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 /// before the user gives up on it.
 const READ_OFFLINE_WAIT: Duration = Duration::from_secs(30);
 
+/// The longest a read waits for its turn under the download limit. Windows
+/// fails a read after 60 seconds without a byte, and a program that waits
+/// minutes for one block looks frozen, so a limit below about 140 KB/s is not
+/// held exactly by reads of open files.
+const LIMIT_WAIT_MAX: Duration = Duration::from_secs(30);
+
 /// Cap on tracked sequential streams. Only reads in progress matter, so the map
 /// is cleared wholesale rather than aged — losing the ramp costs one read.
 const MAX_PREFETCH_STREAMS: usize = 256;
+
+/// Readers followed in one file. Two programs that read a file at different
+/// places each keep their window; more than this many look like random access.
+const MAX_READERS_PER_FILE: usize = 4;
 
 /// How many `RevisionReader`s stay open at once.
 ///
@@ -131,6 +147,12 @@ pub trait ReadsHost: Clone + Send + Sync + 'static {
     /// The uid Drive gave a file created here as `uid`, once its create has
     /// landed.
     fn landed_uid(&self, uid: &NodeUid) -> Option<NodeUid>;
+
+    /// Where the download limit is kept that the blocks read here count
+    /// toward. `None` for a host without one.
+    fn transfers(&self) -> Option<&TransferRegistry> {
+        None
+    }
 }
 
 /// An open reader plus the node metadata it was opened against.
@@ -223,9 +245,45 @@ pub struct ReadState {
     /// Permits bounding speculative block fetches, so prefetch cannot queue in
     /// front of a read someone is waiting on.
     prefetch_budget: Arc<tokio::sync::Semaphore>,
+    /// Blocks being prefetched. The window moves on one block at a time, so most
+    /// of it is already on its way whenever it does.
+    prefetching: Arc<Mutex<HashSet<BlockKey>>>,
+}
+
+/// The right to prefetch one block, given back when dropped.
+struct PrefetchClaim {
+    key: BlockKey,
+    prefetching: Arc<Mutex<HashSet<BlockKey>>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for PrefetchClaim {
+    fn drop(&mut self) {
+        self.prefetching.lock().remove(&self.key);
+    }
 }
 
 impl ReadState {
+    /// Claim a block for prefetching. `None` when it is on its way already, or
+    /// when the budget is spent and the demand path can have the line.
+    ///
+    /// A block on its way must not take a second permit to wait for the first:
+    /// with a window as large as the budget, the block at its far end would
+    /// never get one.
+    fn claim_prefetch(&self, key: BlockKey) -> Option<PrefetchClaim> {
+        let mut prefetching = self.prefetching.lock();
+        if prefetching.contains(&key) {
+            return None;
+        }
+        let permit = self.prefetch_budget.clone().try_acquire_owned().ok()?;
+        prefetching.insert(key.clone());
+        Some(PrefetchClaim {
+            key,
+            prefetching: self.prefetching.clone(),
+            _permit: permit,
+        })
+    }
+
     /// Drop what is kept for `uid`: its open reader, an open in flight, its
     /// decrypted blocks and its read-ahead cursor. See [`Reads::evict_reader`].
     pub fn evict(&self, uid: &NodeUid) {
@@ -246,6 +304,7 @@ impl Default for ReadState {
             content_repairs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             prefetch: Arc::new(Prefetch::default()),
             prefetch_budget: Arc::new(tokio::sync::Semaphore::new(PREFETCH_BUDGET)),
+            prefetching: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -365,32 +424,51 @@ type BlockFlight = proton_media_rs::SingleFlight<BlockKey, BlockResult>;
 /// told from random ones and only the former prefetched (audit T2).
 #[derive(Default)]
 struct Prefetch {
-    /// Per node: the block index a sequential reader should ask for next, and
-    /// the window depth it has earned.
-    streams: Mutex<HashMap<NodeUid, (u64, u64)>>,
+    /// Per node, the readers seen last, the latest at the end: the block index
+    /// each should ask for next, and the window depth it has earned.
+    streams: Mutex<HashMap<NodeUid, Vec<(u64, u64)>>>,
 }
 
 impl Prefetch {
     /// How far past `last` to read ahead for a read of blocks `[first, last]`,
     /// and record where that read leaves the file's cursor.
     ///
-    /// A read that starts where the last one stopped doubles the window (from
-    /// [`PREFETCH_MIN`], up to [`PREFETCH_MAX`]); anything else is a seek and
+    /// A read that goes on from where the last one stopped doubles the window
+    /// (from [`PREFETCH_MIN`], up to [`PREFETCH_MAX`]); anything else is a seek and
     /// earns nothing, so random access — a database file, a linker — never pays
     /// for speculative blocks it will not read. The first read of a file counts
     /// as sequential: `(0, 0)` is both the initial cursor and block zero.
+    ///
+    /// The kernel asks for far less than a block at a time, so most reads of a
+    /// sequential reader stay inside blocks it has reached already. Those keep
+    /// the window and ask for nothing: the read that entered the block did. Seen
+    /// as seeks, they threw the window away 31 times in every block, and it never
+    /// grew past [`PREFETCH_MIN`].
     fn window(&self, uid: &NodeUid, first: u64, last: u64) -> u64 {
         let mut streams = self.streams.lock();
         if streams.len() > MAX_PREFETCH_STREAMS {
             streams.clear();
         }
-        let stream = streams.entry(uid.clone()).or_insert((0, 0));
-        let depth = if stream.0 == first {
-            (stream.1 * 2).clamp(PREFETCH_MIN, PREFETCH_MAX)
-        } else {
-            0
+        let readers = streams.entry(uid.clone()).or_insert_with(|| vec![(0, 0)]);
+        // The latest first: of two readers close to each other, this read most
+        // likely belongs to the one that is moving.
+        let reader = readers
+            .iter()
+            .rposition(|&(next, _)| first <= next && first + PREFETCH_REORDER >= next);
+        let Some(reader) = reader else {
+            if readers.len() >= MAX_READERS_PER_FILE {
+                readers.remove(0);
+            }
+            readers.push((last + 1, 0));
+            return 0;
         };
-        *stream = (last + 1, depth);
+        let (next, depth) = readers.remove(reader);
+        if last < next {
+            readers.push((next, depth));
+            return 0;
+        }
+        let depth = (depth * 2).clamp(PREFETCH_MIN, PREFETCH_MAX);
+        readers.push((last + 1, depth));
         depth
     }
 }
@@ -613,10 +691,10 @@ impl<H: ReadsHost> Reads<H> {
     /// real sizes and clamps to what was asked for either way. It costs a
     /// straddling fetch and a cached block the next read will not ask for, and
     /// both settle once the geometry is known.
-    fn block_geometry(&self, uid: &NodeUid, mtime: i64, fsize: u64) -> BlockGeometry {
+    fn block_geometry(&self, uid: &NodeUid, mtime: i64, fsize: u64) -> Arc<BlockGeometry> {
         self.cache
             .block_geometry(uid, mtime, fsize)
-            .unwrap_or_else(|| BlockGeometry::uniform(fsize))
+            .unwrap_or_else(|| Arc::new(BlockGeometry::uniform(fsize)))
     }
 
     /// Serve bytes `[offset, offset + len)` of `uid`'s active revision, hitting
@@ -780,6 +858,7 @@ impl<H: ReadsHost> Reads<H> {
                 warn!(%uid, start = span.start, len = span.len, error = %e, "block read failed");
                 lost(offline)
             })?;
+            self.count_download(bytes.len() as u64);
             if bytes.len() as u64 == span.len {
                 bytes
             } else {
@@ -891,6 +970,7 @@ impl<H: ReadsHost> Reads<H> {
             ReadError::Failed
         })?;
         let outcome = self.drive.download_file_to(uid, &mut file).await;
+        self.count_download(file.metadata().map_or(0, |m| m.len()));
         let stored = (|| {
             outcome.map_err(|error| {
                 warn!(%uid, %error, "repair download failed");
@@ -951,7 +1031,9 @@ impl<H: ReadsHost> Reads<H> {
         cache_blocks: bool,
     ) {
         let depth = self.state.prefetch.window(uid, first, last);
-        if depth == 0 {
+        // Under a limit that is used up, the next read needs the bandwidth more
+        // than a guess about the one after it.
+        if depth == 0 || !self.download_wait().is_zero() {
             return;
         }
         let geometry = self.block_geometry(uid, mtime, fsize);
@@ -985,12 +1067,13 @@ impl<H: ReadsHost> Reads<H> {
             // finishes.
             let mut set = tokio::task::JoinSet::new();
             for span in wanted {
-                let Ok(permit) = core.state.prefetch_budget.clone().try_acquire_owned() else {
-                    break; // the budget is spent; the demand path can have it
+                let key = (uid.clone(), mtime, fsize, span);
+                let Some(claim) = core.state.claim_prefetch(key) else {
+                    continue;
                 };
                 let (core, reader, uid) = (core.clone(), reader.clone(), uid.clone());
                 set.spawn(async move {
-                    let _permit = permit;
+                    let _claim = claim;
                     if let Err(error) = core
                         .fetch_block(&reader, &uid, mtime, fsize, span, cache_blocks)
                         .await
@@ -1000,6 +1083,33 @@ impl<H: ReadsHost> Reads<H> {
                 });
             }
             while set.join_next().await.is_some() {}
+        });
+    }
+
+    fn count_download(&self, bytes: u64) {
+        if let Some(transfers) = self.host.transfers() {
+            transfers.count_download(bytes);
+        }
+    }
+
+    fn download_wait(&self) -> Duration {
+        self.host
+            .transfers()
+            .map_or(Duration::ZERO, TransferRegistry::download_wait)
+    }
+
+    /// Wait until the download limit has room again, for at most
+    /// [`LIMIT_WAIT_MAX`], or until the system goes to sleep.
+    fn wait_for_limit(&self) {
+        let wait = self.download_wait().min(LIMIT_WAIT_MAX);
+        if wait.is_zero() {
+            return;
+        }
+        self.rt.block_on(async {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = self.host.sleep_entered() => {}
+            }
         });
     }
 
@@ -1070,6 +1180,9 @@ impl<H: ReadsHost> Reads<H> {
         }
 
         if !misses.is_empty() {
+            // Before the deadline starts: a read held back by the user's limit
+            // is not one Drive left without an answer.
+            self.wait_for_limit();
             // One deadline for the whole read, including any wait for a lost
             // link. A fetch that failed because the link went down is tried
             // once more when it is back, so a blip is a slow read, not an `EIO`.
@@ -1339,6 +1452,77 @@ mod prefetch_tests {
         NodeUid::new(VolumeId::from("vol"), LinkId::from(link))
     }
 
+    /// Read `blocks` blocks in order, `request` bytes at a time, and return the
+    /// window each block was entered with.
+    fn windows_of_reads(request: u64, blocks: u64) -> Vec<u64> {
+        let block = pdfs_store::cache::BLOCK_SIZE;
+        let prefetch = Prefetch::default();
+        let node = uid("a");
+        let mut windows = Vec::new();
+        let mut at = 0;
+        while at < blocks * block {
+            let window = prefetch.window(&node, at / block, (at + request - 1) / block);
+            match at % block {
+                0 => windows.push(window),
+                _ => assert_eq!(window, 0, "asked for again inside a block"),
+            }
+            at += request;
+        }
+        windows
+    }
+
+    #[test]
+    fn reads_smaller_than_a_block_ramp_up_too() {
+        for request in [4 << 10, 128 << 10, 1 << 20, 4 << 20] {
+            assert_eq!(
+                windows_of_reads(request, 5),
+                [PREFETCH_MIN, 4, PREFETCH_MAX, PREFETCH_MAX, PREFETCH_MAX],
+                "{request} bytes at a time"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_read_of_the_block_before_keeps_the_window() {
+        let prefetch = Prefetch::default();
+        let node = uid("a");
+        for block in 0..3 {
+            prefetch.window(&node, block, block);
+        }
+        assert_eq!(prefetch.window(&node, 1, 1), 0);
+        assert_eq!(prefetch.window(&node, 3, 3), PREFETCH_MAX);
+    }
+
+    /// Drive files do not all have 4 MiB blocks, so a read can begin in one block
+    /// and end in the next.
+    #[test]
+    fn a_read_across_a_block_boundary_goes_on() {
+        let prefetch = Prefetch::default();
+        let node = uid("a");
+        let depths: Vec<u64> = (0..4)
+            .map(|block| prefetch.window(&node, block, block + 1))
+            .collect();
+        assert_eq!(depths, vec![PREFETCH_MIN, 4, PREFETCH_MAX, PREFETCH_MAX]);
+    }
+
+    #[test]
+    fn a_block_on_its_way_takes_no_second_permit() {
+        let state = ReadState::default();
+        let key = |idx: u64| {
+            let span = pdfs_store::cache::BlockGeometry::uniform(1 << 30).span(idx);
+            (uid("a"), 1, 1 << 30, span.unwrap())
+        };
+        let budget = PREFETCH_BUDGET as u64;
+        let mut claims: Vec<_> = (0..budget - 1)
+            .map(|idx| state.claim_prefetch(key(idx)).expect("the budget has room"))
+            .collect();
+        assert!(state.claim_prefetch(key(0)).is_none(), "claimed twice");
+        claims.push(state.claim_prefetch(key(budget - 1)).expect("one is left"));
+        assert!(state.claim_prefetch(key(budget)).is_none(), "over budget");
+        drop(claims);
+        assert!(state.claim_prefetch(key(0)).is_some(), "not given back");
+    }
+
     #[test]
     fn a_sequential_reader_ramps_up_to_the_cap() {
         let prefetch = Prefetch::default();
@@ -1347,6 +1531,28 @@ mod prefetch_tests {
             .map(|next| prefetch.window(&node, next, next))
             .collect();
         assert_eq!(depths, vec![2, 4, 8, 8, 8, 8]);
+    }
+
+    #[test]
+    fn two_readers_of_one_file_each_keep_their_window() {
+        let prefetch = Prefetch::default();
+        let node = uid("a");
+        for block in 0..4 {
+            prefetch.window(&node, block, block);
+            prefetch.window(&node, 100 + block, 100 + block);
+        }
+        assert_eq!(prefetch.window(&node, 4, 4), PREFETCH_MAX);
+        assert_eq!(prefetch.window(&node, 104, 104), PREFETCH_MAX);
+    }
+
+    #[test]
+    fn a_file_read_at_random_follows_only_the_last_few_places() {
+        let prefetch = Prefetch::default();
+        let node = uid("a");
+        for block in 1..50 {
+            assert_eq!(prefetch.window(&node, block * 10, block * 10), 0);
+        }
+        assert_eq!(prefetch.streams.lock()[&node].len(), MAX_READERS_PER_FILE);
     }
 
     #[test]
@@ -1421,12 +1627,14 @@ mod service_tests {
     #[derive(Clone)]
     struct Host {
         sleeping: Arc<tokio::sync::watch::Sender<bool>>,
+        transfers: Arc<TransferRegistry>,
     }
 
     impl Host {
         fn new() -> Self {
             Self {
                 sleeping: Arc::new(tokio::sync::watch::channel(false).0),
+                transfers: TransferRegistry::new(),
             }
         }
     }
@@ -1453,6 +1661,9 @@ mod service_tests {
         }
         fn landed_uid(&self, _uid: &NodeUid) -> Option<NodeUid> {
             None
+        }
+        fn transfers(&self) -> Option<&TransferRegistry> {
+            Some(&self.transfers)
         }
     }
 
@@ -1568,6 +1779,47 @@ mod service_tests {
                 .is_none()
         );
         assert_eq!(f.client.requests(), before);
+    }
+
+    #[test]
+    fn reads_of_an_open_file_keep_to_the_download_limit() {
+        let f = fixture();
+        let transfers = &f.host.transfers;
+        transfers.set_limits(0, 64 << 10);
+        let started = Instant::now();
+        assert_eq!(f.read(0, 4096).unwrap(), f.expected(0, 4096));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // At least a block of 1 MiB counted, which takes 16 s at this limit.
+        assert!(transfers.download_wait() > Duration::from_secs(10));
+
+        // The first read learned the file's real blocks; this one caches the
+        // first of them.
+        transfers.set_limits(0, 0);
+        assert_eq!(f.read(0, 4096).unwrap(), f.expected(0, 4096));
+        // A new limit forgets what the old one was owed.
+        transfers.set_limits(0, 1 << 20);
+        transfers.count_download(3 << 20);
+        let started = Instant::now();
+        assert_eq!(f.read(4096, 4096).unwrap(), f.expected(4096, 4096));
+        assert!(started.elapsed() < Duration::from_secs(1), "a cached read");
+        assert_eq!(f.read(9 << 20, 4096).unwrap(), f.expected(9 << 20, 4096));
+        assert!(started.elapsed() > Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn a_read_held_back_by_the_limit_ends_when_the_system_goes_to_sleep() {
+        let f = fixture();
+        f.host.transfers.set_limits(0, 1024);
+        f.host.transfers.count_download(1 << 20);
+        let sleeping = f.host.sleeping.clone();
+        let sleeper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            sleeping.send_replace(true);
+        });
+        let started = Instant::now();
+        assert_eq!(f.read(0, 4096), Err(ReadError::Offline));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        sleeper.join().unwrap();
     }
 
     #[test]

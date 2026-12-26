@@ -280,6 +280,22 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
+    /// Upload a picture or a video to the photos timeline and print its uid.
+    ///
+    /// The capture time is the one in the file's EXIF, or else its
+    /// modification time.
+    UploadPhoto {
+        /// The picture or video.
+        #[arg(value_hint = ValueHint::FilePath)]
+        file: PathBuf,
+    },
+    /// Move photos to the trash, by uid. A photo stored as a RAW and a JPEG
+    /// goes with both of its files.
+    TrashPhotos {
+        /// Photo node uids in `volume~link` form (from `pdfs photos`).
+        #[arg(required = true)]
+        uids: Vec<String>,
+    },
     /// List the photo albums (including ones shared with this account).
     Albums,
     /// Import a Google Photos Takeout export into Proton Photos.
@@ -580,6 +596,17 @@ enum Command {
         #[arg(value_parser = ["viewer", "editor", "admin"], ignore_case = true)]
         role: String,
     },
+    /// Send the email of a pending invitation again.
+    ShareResend {
+        /// File/folder path, inside the mountpoint or relative to it.
+        #[arg(add = ArgValueCompleter::new(complete::drive_path))]
+        path: PathBuf,
+        /// Invitation id, from `pdfs members`.
+        #[arg(add = ArgValueCompleter::new(complete::share_entry_id))]
+        id: String,
+        /// Entry kind: proton or external.
+        kind: ShareKindArg,
+    },
     /// Stop sharing a node, or remove one member or pending invitation.
     ///
     /// With only a path, removes the public link, every invitation and every
@@ -777,6 +804,10 @@ enum DeviceCmd {
         /// Drop the adoption and go back to matching by hostname.
         #[arg(long, conflicts_with = "uid")]
         clear: bool,
+        /// Register this machine as a new computer, also when the account has
+        /// one with the same name.
+        #[arg(long, conflicts_with_all = ["uid", "clear"])]
+        new: bool,
     },
     /// Sync the same folders as another computer: this machine continues that
     /// computer's device alongside it, and its folders are offered for syncing
@@ -1168,6 +1199,8 @@ fn main() -> Result<()> {
             favorites,
         } => cmd_photos(limit, offset, favorites),
         Command::Favorite { uid, remove } => cmd_favorite(uid, remove),
+        Command::UploadPhoto { file } => cmd_upload_photo(file),
+        Command::TrashPhotos { uids } => cmd_trash_photos(uids),
         Command::Albums => cmd_albums(),
         Command::ImportGooglePhotos {
             archives,
@@ -1245,6 +1278,7 @@ fn main() -> Result<()> {
             kind,
             role,
         } => cmd_share_role(path, id, kind, role),
+        Command::ShareResend { path, id, kind } => cmd_share_resend(path, id, kind),
         Command::Unshare { path, id, kind } => cmd_unshare(path, id, kind),
         Command::Versions { action } => cmd_versions(action),
         Command::PublicLink { action } => cmd_public_link(action),

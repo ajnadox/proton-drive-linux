@@ -123,6 +123,7 @@ impl Core {
         folder_uid: &NodeUid,
         cached: bool,
         primary_root: bool,
+        asked: Option<u64>,
     ) -> Result<(), Errno> {
         if cached {
             return Ok(());
@@ -133,7 +134,7 @@ impl Core {
         })?;
         debug!(%folder_uid, count = nodes.len(), "offline: listing a folder from what the DB knows");
         self.link.stale_listings.lock().insert(ino);
-        self.adopt_db_listing(ino, folder_uid, nodes, primary_root)
+        self.adopt_db_listing(ino, folder_uid, nodes, primary_root, asked)
     }
 
     /// Relist every folder [`Core::adopt_stale_listing`] served while offline.
@@ -156,13 +157,16 @@ impl Core {
         }
     }
 
-    /// Install `nodes`, read from the DB, as `ino`'s listing.
+    /// Install `nodes`, read from the DB, as `ino`'s listing. With `asked`,
+    /// answers EAGAIN if the listing was dropped since
+    /// ([`State::listing_dropped_since`]).
     pub(super) fn adopt_db_listing(
         &self,
         ino: u64,
         folder_uid: &NodeUid,
         mut nodes: Vec<Node>,
         primary_root: bool,
+        asked: Option<u64>,
     ) -> Result<(), Errno> {
         let folder_uid = folder_uid.clone();
         if primary_root {
@@ -175,6 +179,9 @@ impl Core {
         let mut st = self.state();
         if st.children.contains_key(&ino) {
             return Ok(());
+        }
+        if asked.is_some_and(|asked| st.listing_dropped_since(ino, asked)) {
+            return Err(Errno::EAGAIN);
         }
         let mut child_inos = Vec::with_capacity(nodes.len());
         let mut needs_size = Vec::new();
@@ -193,7 +200,7 @@ impl Core {
             }
             child_inos.push(st.intern_from_db(ino, node));
         }
-        st.children.insert(ino, child_inos);
+        st.children.insert(ino, child_inos.into());
         let root_snapshot = primary_root.then(|| RootListingSnapshot::capture(&st, ino).unwrap());
         drop(st);
         self.flush_access_changes();
@@ -214,19 +221,58 @@ impl Core {
     /// root listed again after a restart, an event, a newer refresh of a shared
     /// folder. The listing is still owed, so it is taken again rather than
     /// handed to the lookup or open that asked (B159).
+    ///
+    /// The last attempt takes what Drive answers even if the listing was
+    /// dropped meanwhile: a folder that changes without pause still has to be
+    /// listed, and its next change drops the listing again.
     pub(super) fn ensure_children(&self, ino: u64) -> Result<(), Errno> {
         for _ in 1..LISTING_ATTEMPTS {
-            match self.list_children(ino) {
+            match self.list_children(ino, false) {
                 Err(e) if e.code() == Errno::EAGAIN.code() => {
                     debug!(ino, "listing changed while it was published; listing again");
                 }
                 done => return done,
             }
         }
-        self.list_children(ino)
+        self.list_children(ino, true)
     }
 
-    pub(super) fn list_children(&self, ino: u64) -> Result<(), Errno> {
+    /// What `read` finds in the listing of folder `ino`, listed first if it is
+    /// not resident.
+    ///
+    /// The listing can be dropped again between [`Core::ensure_children`] and
+    /// the lock it is read under: by an event, or a refresh. What is gone then
+    /// is what the folder holds, not the files in it, so it is listed again
+    /// rather than read as empty (`docs/BUGS.md` B350).
+    pub(super) fn listed<T>(
+        &self,
+        ino: u64,
+        read: impl Fn(&State, &[u64]) -> T,
+    ) -> Result<T, Errno> {
+        for _ in 0..LISTING_READ_ATTEMPTS {
+            if let Some(found) = self.listed_once(ino, &read)? {
+                return Ok(found);
+            }
+            debug!(ino, "listing dropped before it was read; listing again");
+        }
+        Err(Errno::EAGAIN)
+    }
+
+    /// One attempt of [`Core::listed`]: `None` when the listing was dropped
+    /// before it could be read. For the dispatch loop, which must leave listing
+    /// it again to a worker.
+    pub(super) fn listed_once<T>(
+        &self,
+        ino: u64,
+        read: impl Fn(&State, &[u64]) -> T,
+    ) -> Result<Option<T>, Errno> {
+        self.ensure_children(ino)?;
+        let st = self.state();
+        Ok(st.children.get(&ino).map(|kids| read(&st, kids)))
+    }
+
+    /// One attempt of [`Core::ensure_children`], the last one if `last`.
+    pub(super) fn list_children(&self, ino: u64, last: bool) -> Result<(), Errno> {
         let (folder_uid, cached) = {
             let st = self.state();
             match st.entries.get(&ino) {
@@ -251,6 +297,12 @@ impl Core {
             }
             return Ok(());
         }
+        // Noted before the DB is read, and the DB read once it has every change
+        // the tree has. A listing is dropped under the lock and its row is
+        // written after it, so a caller in between found the folder still
+        // listed and put the dropped listing back (B366).
+        let noted = ListingAsked::begin(self, ino);
+        let asked = (!last).then_some(noted.drops);
         // Offline fast path: a folder the DB still records as fully enumerated
         // can be rebuilt from disk without hitting the API, even if its listing
         // was trimmed from the hot cache mid-run.
@@ -260,7 +312,9 @@ impl Core {
             self.db.children_if_listed(&folder_uid)
         };
         match cached_nodes {
-            Ok(Some(nodes)) => return self.adopt_db_listing(ino, &folder_uid, nodes, primary_root),
+            Ok(Some(nodes)) => {
+                return self.adopt_db_listing(ino, &folder_uid, nodes, primary_root, asked);
+            }
             Ok(None) => {}
             Err(e) => warn!(%folder_uid, error = %e, "db children_if_listed failed"),
         }
@@ -273,10 +327,10 @@ impl Core {
                 warn!(%folder_uid, error = %e, "db known_children failed");
                 Errno::EIO
             })?;
-            return self.adopt_db_listing(ino, &folder_uid, nodes, primary_root);
+            return self.adopt_db_listing(ino, &folder_uid, nodes, primary_root, asked);
         }
         if !self.is_online() {
-            return self.adopt_stale_listing(ino, &folder_uid, cached, primary_root);
+            return self.adopt_stale_listing(ino, &folder_uid, cached, primary_root, asked);
         }
         // Single flight: callers that find the folder unlisted at the same
         // time share one listing. Each used to ask Drive itself, and all but
@@ -303,6 +357,7 @@ impl Core {
         // Read before the queue is: a create that lands from here on may retire
         // a stand-in the listing holds (B330).
         let landings = self.writes.landings();
+        let fetched = ListingAsked::begin(self, ino);
         // The service asks Drive, inside the daemon's admission of cold
         // listings, and lays the queue over a folder of the account's own
         // (B132, B166). A shared folder's listing is published as Drive has it.
@@ -312,7 +367,7 @@ impl Core {
         } = match self.listings().fetch(&folder_uid, !foreign) {
             Ok(fetched) => fetched,
             Err(ListError::Offline) => {
-                return self.adopt_stale_listing(ino, &folder_uid, cached, primary_root);
+                return self.adopt_stale_listing(ino, &folder_uid, cached, primary_root, asked);
             }
             Err(ListError::Failed) => return Err(Errno::EIO),
         };
@@ -356,11 +411,11 @@ impl Core {
             for uid in &removed {
                 st.hide_foreign_subtree(uid);
             }
-            let children = snapshot
+            let children: Vec<u64> = snapshot
                 .into_iter()
                 .map(|node| st.intern_from_db(ino, node))
                 .collect();
-            st.children.insert(ino, children);
+            st.children.insert(ino, children.into());
             drop(st);
             self.flush_access_changes();
             if let Some(key) = foreign_key.as_deref() {
@@ -382,8 +437,20 @@ impl Core {
         // knew, and what was made in the folder by its path afterwards was
         // sent to a parent Drive never had. Taken again, the listing has the
         // node as it landed (B330).
-        if self.writes.landings() != landings && lists_a_landed_stand_in(&self.db, &filtered_nodes)
+        //
+        // The same for a file that Drive lists where a lost answer had left it,
+        // and that was moved here meanwhile: it showed in both folders (B409).
+        if self.writes.landings() != landings
+            && (lists_a_landed_stand_in(&self.db, &filtered_nodes)
+                || lists_what_is_elsewhere(&st, ino, &filtered_nodes))
         {
+            return Err(Errno::EAGAIN);
+        }
+        // An event dropped the folder's listing while this one was on its way,
+        // so Drive may have answered before the change the event reports.
+        // Published, it stayed until something else changed in the folder, and
+        // a file or folder made on another device was missing (B359).
+        if !last && st.listing_dropped_since(ino, fetched.drops) {
             return Err(Errno::EAGAIN);
         }
         let mut child_inos = Vec::with_capacity(filtered_nodes.len());
@@ -404,7 +471,7 @@ impl Core {
             .collect();
         let inos = st.intern_batch_with_inos(ino, filtered_nodes, preassigned);
         child_inos.extend(inos);
-        st.children.insert(ino, child_inos);
+        st.children.insert(ino, child_inos.into());
         let root_snapshot = primary_root.then(|| RootListingSnapshot::capture(&st, ino).unwrap());
         // Record the listing as complete so a later restart (or a trimmed hot
         // cache) can rebuild it from the DB without the API. Written with the
@@ -432,12 +499,34 @@ impl Core {
     /// already cached, and nothing is downloaded here — the front-end pulls the
     /// thumbnails it actually paints via [`Photos::photo_thumbs`](crate::photos::Photos::photo_thumbs).
     pub(super) fn listing_stale(&self, key: &str, ttl: Duration) -> bool {
-        listing_stale(&self.db, key, ttl)
+        pdfs_vfs::trash::listing_stale(&self.db, key, ttl)
     }
 }
 
-/// Whether the listing stamped under `key` is older than `ttl`, or was never
-/// stamped.
+/// A listing asked of Drive, noted in the tree until it is dropped
+/// ([`State::listing_asked`]).
+struct ListingAsked<'a> {
+    core: &'a Core,
+    ino: u64,
+    /// How often the folder's listing had been dropped when it was asked.
+    drops: u64,
+}
+
+impl<'a> ListingAsked<'a> {
+    fn begin(core: &'a Core, ino: u64) -> Self {
+        let mut st = core.state();
+        let drops = st.listing_asked(ino);
+        st.settle();
+        Self { core, ino, drops }
+    }
+}
+
+impl Drop for ListingAsked<'_> {
+    fn drop(&mut self) {
+        self.core.state().listing_answered(self.ino);
+    }
+}
+
 /// Whether `nodes`, a listing read from the queue, hold a stand-in whose row
 /// is gone: its create has landed, or it was deleted, since the queue was
 /// read.
@@ -447,9 +536,11 @@ fn lists_a_landed_stand_in(db: &Db, nodes: &[Node]) -> bool {
     })
 }
 
-pub(crate) fn listing_stale(db: &Db, key: &str, ttl: Duration) -> bool {
-    match db.state_i64(key).ok().flatten() {
-        Some(ms) => now_ms().saturating_sub(ms) >= ttl.as_millis() as i64,
-        None => true,
-    }
+/// Whether the tree has one of `nodes`, a listing of folder `ino`, in another
+/// folder.
+fn lists_what_is_elsewhere(st: &State, ino: u64, nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| {
+        let known = st.by_uid.get(&node.uid).and_then(|at| st.entries.get(at));
+        known.is_some_and(|entry| entry.parent != ino)
+    })
 }

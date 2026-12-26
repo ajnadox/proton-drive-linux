@@ -7,19 +7,10 @@ impl Core {
     /// Resolve a child `name` within `parent` to its `(inode, uid)`, ensuring
     /// the parent's listing is cached first.
     pub(super) fn lookup_child(&self, parent: u64, name: &str) -> Result<(u64, NodeUid), Errno> {
-        self.ensure_children(parent)?;
-        let st = self.state();
-        st.children
-            .get(&parent)
-            .and_then(|kids| {
-                kids.iter().copied().find_map(|ino| {
-                    st.entries
-                        .get(&ino)
-                        .filter(|e| e.node.name == name)
-                        .map(|e| (ino, e.uid.clone()))
-                })
-            })
-            .ok_or(Errno::ENOENT)
+        self.listed(parent, |st, _| {
+            st.child(parent, name).map(|(ino, e)| (ino, e.uid.clone()))
+        })?
+        .ok_or(Errno::ENOENT)
     }
 
     /// Walk a mountpoint-relative path to its `(inode, uid)`, enumerating each
@@ -55,9 +46,23 @@ impl Core {
     /// constant is not something to show a user, and "does not exist" and "the
     /// API is down" want different copy and different buttons. This is the one
     /// place that knows enough to tell them apart, so it is the place that does.
+    ///
+    /// A new file has its uid from Drive in the database a moment before the
+    /// tree does. Its stand-in is nothing Drive knows by then, so the path is
+    /// resolved again once the tree has the uid (`docs/BUGS.md` B356).
     pub(super) fn resolve(&self, rel: &Path) -> CoreResult<(u64, NodeUid)> {
-        self.resolve_path(rel)
-            .map_err(|e| self.errno_error(e, &format!("could not resolve {}", rel.display())))
+        let resolved = self.resolve_path(rel);
+        let resolved = match &resolved {
+            Ok((ino, uid))
+                if is_local_uid(uid)
+                    && let Some(real) = self.landed_row_uid(*ino) =>
+            {
+                self.drain.landing_creates.wait_for(&real);
+                self.resolve_path(rel)
+            }
+            _ => resolved,
+        };
+        resolved.map_err(|e| self.errno_error(e, &format!("could not resolve {}", rel.display())))
     }
 
     /// Resolve a wire-format uid only when one of this daemon's locations

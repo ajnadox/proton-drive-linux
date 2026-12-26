@@ -219,6 +219,15 @@ pub(crate) fn answer_can_come_later(e: &ProtonError) -> bool {
 }
 
 /// The error a call reports when it runs past `after` without an answer.
+/// Whether `error` is [`no_answer`]: our own limit ran out, not the server's.
+pub(crate) fn is_no_answer(error: &ProtonError) -> bool {
+    matches!(
+        error,
+        ProtonError::Api(ProtonApiError { code: ResponseCode::RequestTimeout, message, .. })
+            if message.starts_with("no answer within")
+    )
+}
+
 pub(crate) fn no_answer(after: Duration) -> ProtonError {
     ProtonError::Api(ProtonApiError {
         code: ResponseCode::RequestTimeout,
@@ -311,15 +320,6 @@ impl Core {
     /// Whether the mount currently believes Proton is reachable.
     pub(crate) fn is_online(&self) -> bool {
         self.link.is_online()
-    }
-
-    /// Whether a namespace change through the mount goes to Drive inside the
-    /// syscall. Only with [`AppConfig::local_first`] off, and only online;
-    /// otherwise it is queued and the drain sends it.
-    ///
-    /// [`AppConfig::local_first`]: pdfs_core::config::AppConfig::local_first
-    pub(crate) fn sends_inline(&self) -> bool {
-        !self.local_first && self.is_online()
     }
 
     /// Run a remote call a caller is waiting on, giving up after
@@ -447,6 +447,7 @@ impl Core {
         // Downloads for pins failed while the link was down, and the events
         // that would have named the files are behind us (`docs/BUGS.md` B282).
         self.recheck_all_pins();
+        self.profile().resume_save();
         // A mirror pass the outage failed is not asked for again: the event
         // that named its change was read before the drop. Without this the
         // folder waited for the engine's two-minute poll (`docs/BUGS.md` B321).
@@ -585,6 +586,21 @@ impl OnlineProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B347: the timeline refresh shrinks its chunk only when our own limit
+    /// ran out, not when the server itself answered 408.
+    #[test]
+    fn only_our_own_limit_counts_as_no_answer() {
+        assert!(is_no_answer(&no_answer(Duration::from_secs(60))));
+        let server = ProtonError::Api(ProtonApiError {
+            code: ResponseCode::RequestTimeout,
+            http_status: 408,
+            message: "Request timeout".into(),
+            details: None,
+        });
+        assert!(!is_no_answer(&server));
+        assert!(!is_no_answer(&going_to_sleep()));
+    }
 
     fn api(code: ResponseCode) -> ProtonError {
         ProtonError::Api(ProtonApiError {

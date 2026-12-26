@@ -8,12 +8,16 @@ use std::sync::Arc;
 use crate::open::{DirListing, OpenFiles};
 use pdfs_core::{Access, access_for};
 use pdfs_drive::documents::is_document;
+use pdfs_drive::node_revision_id;
 use pdfs_store::db::Db;
 #[cfg(any(test, feature = "test-support"))]
 use proton_drive_rs::MemberRole;
 use proton_drive_rs::proton_sdk::ids::NodeUid;
 use proton_drive_rs::{Node, NodeKind};
 use tracing::warn;
+
+mod kids;
+pub use kids::{Entries, Kids};
 
 /// Why the tree refused an operation on a node. The kernel adapter maps it
 /// to an errno.
@@ -103,16 +107,26 @@ pub fn ino_lid(ino: u64) -> Option<i64> {
 /// translates at the kernel boundary.
 pub struct State {
     /// inode -> node metadata.
-    pub entries: HashMap<u64, Entry>,
+    pub entries: Entries,
     /// Dedupe inodes by node uid so a node keeps a stable inode across lookups.
     pub by_uid: HashMap<NodeUid, u64>,
     /// Cached directory listings: parent inode -> child inodes. Presence of a
     /// key means the directory has been enumerated.
-    pub children: HashMap<u64, Vec<u64>>,
+    pub children: HashMap<u64, Kids>,
+    /// The folders whose listing is on its way from Drive, with how many
+    /// callers asked and how often it was dropped meanwhile
+    /// ([`State::listing_asked`]).
+    listings_asked: HashMap<u64, (usize, u64)>,
     /// The inodes some session has been rooted at ([`State::install_root`]).
     /// A root is its own parent. Kept after its session unmounts: the node is
     /// still one of ours.
     pub roots: HashSet<u64>,
+    /// The inodes of nodes this run first heard of from a listing, and that
+    /// nothing here has answered for, renamed or written since. One may be what
+    /// a create of ours made whose answer was lost ([`State::known_as_other`]).
+    /// A start takes over what an earlier run heard of like this
+    /// ([`Db::maybe_made_unanswered`]).
+    only_listed: HashSet<u64>,
     /// The next inode for a node the database could not give a local id, from
     /// a range lids never reach ([`FALLBACK_INO`]).
     pub next_ino: u64,
@@ -140,6 +154,47 @@ pub struct State {
     /// used to wait behind it for no reason: the maps were already updated
     /// before the first row was written.
     outbox: Vec<DbWrite>,
+    /// The turn the next guard with writes takes, handed out under the lock.
+    next_turn: u64,
+    /// Where guards wait for their turn to write.
+    turns: Arc<WriteTurns>,
+}
+
+/// Puts the write-throughs in the order of the changes that owed them.
+///
+/// A guard writes after it lets the lock go, so without turns two guards can
+/// write in the other order than they changed the tree. The row then keeps
+/// what the earlier change wrote, such as a name a rename just replaced. A
+/// guard takes its turn under the lock and writes once the turns before it
+/// have, so only writers wait for each other, never the lock.
+#[derive(Default)]
+struct WriteTurns {
+    served: parking_lot::Mutex<u64>,
+    done: parking_lot::Condvar,
+}
+
+/// One guard's place in [`WriteTurns`]. Dropping it waits for the turn, if it
+/// has not come yet, and passes it on: a turn is never skipped.
+struct WriteTurn {
+    turns: Arc<WriteTurns>,
+    turn: u64,
+}
+
+impl WriteTurn {
+    fn wait(&self) {
+        let mut served = self.turns.served.lock();
+        while *served != self.turn {
+            self.turns.done.wait(&mut served);
+        }
+    }
+}
+
+impl Drop for WriteTurn {
+    fn drop(&mut self) {
+        self.wait();
+        *self.turns.served.lock() = self.turn + 1;
+        self.turns.done.notify_all();
+    }
 }
 
 /// A write-through queued by a `State` mutation, applied after the lock drops.
@@ -173,6 +228,7 @@ impl DbWrite {
                 Self::SetShareAccess(..) => "set_share_access",
             };
             warn!(%error, write = what, "db write-through failed");
+            db.note_lost_tree_write();
         }
     }
 }
@@ -219,15 +275,59 @@ impl Drop for StateGuard<'_> {
             return;
         };
         let writes = std::mem::take(&mut guard.outbox);
+        if writes.is_empty() {
+            return;
+        }
+        let turn = guard.take_turn();
         // The lock goes before the writes do. That ordering is the feature.
         drop(guard);
+        turn.wait();
         for write in writes {
             write.apply(self.db);
         }
     }
 }
 
+impl StateGuard<'_> {
+    /// Release the lock, then wait until every change made under it so far is
+    /// in the database. For a read of the database that must not be older than
+    /// the tree is now.
+    pub fn settle(mut self) {
+        drop(self.release());
+    }
+
+    /// Release the lock and write the outbox, in turn with the other guards.
+    /// The next guard writes once the turn is dropped.
+    fn release(&mut self) -> WriteTurn {
+        let mut guard = self.guard.take().expect("held until drop");
+        let writes = std::mem::take(&mut guard.outbox);
+        let turn = guard.take_turn();
+        drop(guard);
+        turn.wait();
+        for write in writes {
+            write.apply(self.db);
+        }
+        turn
+    }
+
+    /// Release the lock, then write the outbox and `node`, in turn with the
+    /// other guards. For a write whose failure the caller has to report.
+    pub fn finish_with(mut self, node: &Node) -> pdfs_core::Result<()> {
+        let _turn = self.release();
+        self.db.upsert_node(node)
+    }
+}
+
 impl State {
+    fn take_turn(&mut self) -> WriteTurn {
+        let turn = self.next_turn;
+        self.next_turn += 1;
+        WriteTurn {
+            turns: self.turns.clone(),
+            turn,
+        }
+    }
+
     /// Retire the last resident reference to an unlinked inode without touching its
     /// persisted node row. The namespace path already chose whether that row is
     /// disposable or retained as queued-trash authority.
@@ -274,16 +374,26 @@ impl State {
     /// ([`lid_ino`]).
     pub fn new(db: Arc<Db>, share_access: HashMap<NodeUid, Access>) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: Entries::default(),
             by_uid: HashMap::new(),
             children: HashMap::new(),
+            listings_asked: HashMap::new(),
             roots: HashSet::new(),
+            only_listed: match db.maybe_made_unanswered() {
+                Ok(lids) => lids.into_iter().map(lid_ino).collect(),
+                Err(e) => {
+                    warn!(error = %e, "db maybe_made_unanswered failed");
+                    HashSet::new()
+                }
+            },
             next_ino: FALLBACK_INO,
             open: OpenFiles::default(),
             access_changes: HashSet::new(),
             share_access,
             db,
             outbox: Vec::new(),
+            next_turn: 0,
+            turns: Arc::default(),
         }
     }
     /// Make `root` the root of a session and return its inode, which comes
@@ -380,6 +490,13 @@ impl State {
         }
     }
 
+    /// The child of folder `parent` called `name`. `None` as well when the
+    /// folder is not listed.
+    pub fn child(&self, parent: u64, name: &str) -> Option<(u64, &Entry)> {
+        let ino = self.children.get(&parent)?.named(&self.entries, name)?;
+        self.entries.get(&ino).map(|entry| (ino, entry))
+    }
+
     /// One directory's entries as `readdir` reports them: `.` and `..` first, then
     /// the interned children in `children` order.
     ///
@@ -413,6 +530,24 @@ impl State {
             Some(entry) if entry.writable() => Ok(()),
             Some(_) => Err(NodeError::NotWritable),
             None => Err(NodeError::NotFound),
+        }
+    }
+
+    /// The media type `uid` has once it is called `name`; `None` for a folder,
+    /// or for a node nothing here knows (`docs/BUGS.md` B353).
+    pub fn media_type_renamed(&self, uid: &NodeUid, name: &str) -> Option<String> {
+        let entry = self.by_uid.get(uid).and_then(|ino| self.entries.get(ino));
+        // A create that landed has its real uid in its row before the tree
+        // takes it, and a rename can be sent in between (`docs/BUGS.md` B365).
+        let kind = match entry {
+            Some(entry) => entry.node.kind.clone(),
+            None => self.db.node_by_uid(&uid.to_string()).ok().flatten()?.kind,
+        };
+        match kind {
+            NodeKind::File { media_type, .. } => {
+                Some(pdfs_drive::media_type_renamed(&media_type, name))
+            }
+            NodeKind::Folder => None,
         }
     }
 
@@ -553,7 +688,7 @@ impl State {
 
     fn resident_children(&self) -> HashMap<u64, Vec<u64>> {
         let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
-        for (&ino, entry) in &self.entries {
+        for (&ino, entry) in self.entries.iter() {
             if entry.parent != ino {
                 children.entry(entry.parent).or_default().push(ino);
             }
@@ -786,6 +921,14 @@ impl State {
         self.outbox.push(DbWrite::Upsert(vec![node]));
     }
 
+    /// Write `nodes` through as they are, in one transaction, in order with the
+    /// tree's other changes.
+    pub fn write_through_all(&mut self, nodes: Vec<Node>) {
+        if !nodes.is_empty() {
+            self.outbox.push(DbWrite::Upsert(nodes));
+        }
+    }
+
     pub fn intern(&mut self, parent: u64, mut node: Node) -> u64 {
         self.keep_revision_mtime(&mut node);
         self.outbox.push(DbWrite::Upsert(vec![node.clone()]));
@@ -800,6 +943,12 @@ impl State {
     /// next partial write could not fill its gaps (docs/BUGS.md B123). The
     /// active revision id says whether the content is still the same, and so
     /// whether the size and digest a listing left out are still the ones known.
+    ///
+    /// A file does not lose its active revision. A node without one, for a file
+    /// the tree has at a revision, was read before the file's create landed:
+    /// from its row, or from Drive before it committed the create. Taken, it
+    /// put back the time the file was made here and hid the bytes cached at the
+    /// landing (docs/BUGS.md B119).
     fn keep_revision_mtime(&self, node: &mut Node) {
         let Some(entry) = self
             .by_uid
@@ -808,6 +957,14 @@ impl State {
         else {
             return;
         };
+        if !node.is_folder()
+            && node_revision_id(node).is_none()
+            && node_revision_id(&entry.node).is_some()
+        {
+            node.kind = entry.node.kind.clone();
+            node.modification_time = entry.node.modification_time;
+            return;
+        }
         if let (
             NodeKind::File {
                 active_revision_id: Some(now),
@@ -1004,9 +1161,29 @@ impl State {
             .map(|node| {
                 let access = self.access_for_node(parent, &node);
                 let ino = inos.remove(&node.uid);
-                self.intern_mem_at(parent, node, access, ino)
+                let new = !self.by_uid.contains_key(&node.uid);
+                let ino = self.intern_mem_at(parent, node, access, ino);
+                if new {
+                    self.only_listed.insert(ino);
+                }
+                ino
             })
             .collect()
+    }
+
+    /// Whether the tree has `uid` as a node that no create of ours still
+    /// waiting for its answer can have made: one a create here was answered
+    /// with, one known before the file was made, or one renamed or written here.
+    ///
+    /// A node only a listing brought is not. Drive lists a new node whether or
+    /// not its create was answered, so the listing can be the first to tell of
+    /// what our own create made. Taken for another's, the create's retry landed
+    /// as a conflict copy, and the trash of a create the user took back left
+    /// the file on Drive (`docs/BUGS.md` B388).
+    pub fn known_as_other(&self, uid: &NodeUid) -> bool {
+        self.by_uid
+            .get(uid)
+            .is_some_and(|ino| !self.only_listed.contains(ino))
     }
 
     /// Record `uid`'s listing as complete once the lock is released, after the
@@ -1101,12 +1278,64 @@ impl State {
     /// deletes it after the remote mutation lands.
     pub fn forget_mem(&mut self, uid: &NodeUid) -> Option<(u64, String)> {
         let ino = self.by_uid.remove(uid)?;
+        self.only_listed.remove(&ino);
         let entry = self.entries.remove(&ino)?;
         self.children.remove(&ino);
         if let Some(kids) = self.children.get_mut(&entry.parent) {
             kids.retain(|&k| k != ino);
         }
         Some((entry.parent, entry.node.name))
+    }
+
+    /// Give the entry made here as `local` the uid Drive gave it, now that its
+    /// create has landed. The inode stays. Does nothing for a `local` the tree
+    /// does not have.
+    ///
+    /// Drive lists a new node before it answers the create, so a listing taken
+    /// in between may have put the node in the tree under `real` already, by the
+    /// name it was sent with. There is one node, so that second entry goes, and
+    /// what it held goes to the one that stays. Left in, it had no uid
+    /// that led to it, so nothing could take it out of its folder: a file
+    /// deleted later was still there under its old name (`docs/BUGS.md` B380).
+    /// Returns its parent and name, for the kernel to be told.
+    pub fn land(&mut self, local: &NodeUid, real: &NodeUid) -> Option<(u64, String)> {
+        let ino = self.by_uid.remove(local)?;
+        let listed = self.by_uid.get(real).copied().filter(|&at| at != ino);
+        self.only_listed.remove(&ino);
+        let held = listed.and_then(|at| self.children.remove(&at));
+        let gone = listed.and_then(|_| self.forget_mem(real));
+        self.by_uid.insert(real.clone(), ino);
+        // The node too: the next write of it upserts the row by the node's
+        // uid, and would bring the placeholder row back.
+        if let Some(e) = self.entries.get_mut(&ino) {
+            e.uid = real.clone();
+            e.node.uid = real.clone();
+        }
+        // Its children still name the placeholder as their parent, and the
+        // next write of one would put it back on the row.
+        for kid in self
+            .children
+            .get(&ino)
+            .map(|kids| kids.to_vec())
+            .unwrap_or_default()
+        {
+            if let Some(e) = self.entries.get_mut(&kid)
+                && e.node.parent_uid.as_ref() == Some(local)
+            {
+                e.node.parent_uid = Some(real.clone());
+            }
+        }
+        for kid in held.iter().flat_map(|kids| kids.iter().copied()) {
+            if let Some(e) = self.entries.get_mut(&kid) {
+                e.parent = ino;
+            }
+            if let Some(kids) = self.children.get_mut(&ino)
+                && !kids.contains(&kid)
+            {
+                kids.push(kid);
+            }
+        }
+        gone
     }
 
     /// Move a node to a new parent and/or name within the tree, writing it
@@ -1136,13 +1365,18 @@ impl State {
         let Some(entry) = self.entries.get_mut(&ino) else {
             return;
         };
+        self.only_listed.remove(&ino);
         let old_parent = entry.parent;
         entry.parent = new_parent;
         entry.access = access;
-        entry.node.name = name.to_string();
+        pdfs_drive::rename_node_to(&mut entry.node, name);
         entry.node.parent_uid = Some(new_parent_uid.clone());
         let node = entry.node.clone();
+        // A listing that read Drive and the queue before the rename was in
+        // either would put the old name back (docs/BUGS.md B363).
+        self.outdate_listing_asked(old_parent);
         if old_parent != new_parent {
+            self.outdate_listing_asked(new_parent);
             if let Some(kids) = self.children.get_mut(&old_parent) {
                 kids.retain(|&k| k != ino);
             }
@@ -1165,11 +1399,66 @@ impl State {
     /// trimmed from the hot cache but still `listed` in the DB is exactly the
     /// case that needs invalidating — returning early there would leave
     /// `ensure_children` free to rebuild the stale listing from disk.
+    ///
+    /// A listing on its way from Drive may be older than what drops it here,
+    /// so that is noted as well ([`State::listing_dropped_since`]).
     pub fn invalidate_listing(&mut self, ino: u64) {
         self.children.remove(&ino);
+        self.outdate_listing_asked(ino);
         if let Some(e) = self.entries.get(&ino) {
             let uid = e.uid.clone();
             self.outbox.push(DbWrite::SetListed(uid, false));
+        }
+    }
+
+    /// [`State::invalidate_listing`] for every folder that has a listing or has
+    /// one on its way from Drive. Returns those folders.
+    pub fn invalidate_all_listings(&mut self) -> Vec<u64> {
+        let dirs: HashSet<u64> = self
+            .children
+            .keys()
+            .chain(self.listings_asked.keys())
+            .copied()
+            .collect();
+        for &ino in &dirs {
+            self.invalidate_listing(ino);
+        }
+        dirs.into_iter().collect()
+    }
+
+    /// Note that a listing of `ino` on its way from Drive may be older than
+    /// what the tree has now.
+    fn outdate_listing_asked(&mut self, ino: u64) {
+        if let Some((_, drops)) = self.listings_asked.get_mut(&ino) {
+            *drops += 1;
+        }
+    }
+
+    /// Note that `ino` is about to be listed from Drive. The answer goes to
+    /// [`State::listing_dropped_since`]; every call is paired with one of
+    /// [`State::listing_answered`].
+    pub fn listing_asked(&mut self, ino: u64) -> u64 {
+        let (askers, drops) = self.listings_asked.entry(ino).or_default();
+        *askers += 1;
+        *drops
+    }
+
+    /// Whether the listing of `ino` was dropped since `asked`, or a rename here
+    /// changed it. What Drive answered may lack that change (`docs/BUGS.md`
+    /// B359, B363).
+    pub fn listing_dropped_since(&self, ino: u64, asked: u64) -> bool {
+        self.listings_asked
+            .get(&ino)
+            .is_some_and(|&(_, drops)| drops != asked)
+    }
+
+    /// One caller of [`State::listing_asked`] is done.
+    pub fn listing_answered(&mut self, ino: u64) {
+        if let Some((askers, _)) = self.listings_asked.get_mut(&ino) {
+            *askers -= 1;
+            if *askers == 0 {
+                self.listings_asked.remove(&ino);
+            }
         }
     }
 
@@ -1211,12 +1500,11 @@ impl State {
     }
 
     /// Update a file entry's recorded plaintext size so `getattr` reflects an
-    /// in-progress write before the new revision is sealed.
+    /// in-progress write before the new revision is sealed. The digest goes:
+    /// it is that of the content before the write.
     pub fn set_size(&mut self, ino: u64, size: u64) {
-        if let Some(e) = self.entries.get_mut(&ino)
-            && let NodeKind::File { claimed_size, .. } = &mut e.node.kind
-        {
-            *claimed_size = Some(size as i64);
+        if let Some(e) = self.entries.get_mut(&ino) {
+            crate::nodes::set_unsealed_size(&mut e.node, size);
         }
     }
 
@@ -1237,11 +1525,13 @@ impl State {
     /// the stale size and the file reads as truncated — or empty — while its
     /// bytes sit safely in staging.
     /// Returns the node to persist rather than queueing it in the outbox, and is
-    /// the one mutation here whose write-through the caller must do itself:
-    /// failure has to be reported, not logged. Dropping the row silently means
-    /// the daemon acknowledged a write and then serves the old size for it, so
-    /// the caller has to be able to turn it into a failed `release`.
+    /// the one mutation here whose write-through the caller must do itself,
+    /// through [`StateGuard::finish_with`]: failure has to be reported, not
+    /// logged. Dropping the row silently means the daemon acknowledged a write
+    /// and then serves the old size for it, so the caller has to be able to turn
+    /// it into a failed `release`.
     pub fn record_pending_write(&mut self, ino: u64, size: u64, mtime: i64) -> Option<Node> {
+        self.only_listed.remove(&ino);
         self.set_size(ino, size);
         self.touch_mtime(ino, mtime);
         self.entries.get(&ino).map(|e| e.node.clone())
@@ -1257,9 +1547,11 @@ impl State {
 ///
 /// A pass per listed folder took 1.7 s on a tree of 37,000 nodes with 4,600 of
 /// them listed, at every start before the mount came up (`docs/BUGS.md` B167).
-pub fn listed_children(entries: &HashMap<u64, Entry>, listed: Vec<u64>) -> HashMap<u64, Vec<u64>> {
-    let mut children: HashMap<u64, Vec<u64>> =
-        listed.into_iter().map(|ino| (ino, Vec::new())).collect();
+pub fn listed_children(entries: &HashMap<u64, Entry>, listed: Vec<u64>) -> HashMap<u64, Kids> {
+    let mut children: HashMap<u64, Kids> = listed
+        .into_iter()
+        .map(|ino| (ino, Kids::default()))
+        .collect();
     for (&ino, entry) in entries {
         if ino != entry.parent
             && !entry.node.trashed
@@ -1291,7 +1583,7 @@ mod tests {
         NodeUid::new(VolumeId::from("vol"), LinkId::from(link))
     }
 
-    fn node(link: &str, parent: &str, name: &str, is_dir: bool) -> Node {
+    pub(super) fn node(link: &str, parent: &str, name: &str, is_dir: bool) -> Node {
         Node {
             uid: uid(link),
             parent_uid: Some(uid(parent)),
@@ -1378,11 +1670,61 @@ mod tests {
         let src = st.intern(0, node("src", "root", "src", true));
         let dst = st.intern(0, node("dst", "root", "dst", true));
         let f = st.intern(src, node("f", "src", "f.txt", false));
-        st.children.insert(src, vec![f]);
-        st.children.insert(dst, vec![]);
+        st.children.insert(src, vec![f].into());
+        st.children.insert(dst, vec![].into());
         st.flushed_db().set_listed(&uid("src"), true).unwrap();
         st.flushed_db().set_listed(&uid("dst"), true).unwrap();
         (st, dir, src, dst)
+    }
+
+    /// A folder listed from Drive before its mkdir was answered is in the tree
+    /// twice. Landing leaves one, with what either held (`docs/BUGS.md` B380).
+    #[test]
+    fn a_landed_node_listed_before_its_answer_is_there_once() {
+        let dir = TempDir::new();
+        let db = Arc::new(Db::open(&dir.0.join("t.db")).unwrap());
+        let mut st = State::new(db, HashMap::new());
+        let top = st.intern_from_db(crate::ids::ROOT_INO, node("top", "root", "top", true));
+        let mut made = node("made", "top", "new", true);
+        made.uid = uid("stand-in");
+        let here = st.intern_from_db(top, made);
+        let there = st.intern_from_db(top, node("made", "top", "old", true));
+        let ours = st.intern_from_db(here, node("ours", "stand-in", "ours.txt", false));
+        let theirs = st.intern_from_db(there, node("theirs", "made", "theirs.txt", false));
+        st.children.insert(top, vec![here, there].into());
+        st.children.insert(here, vec![ours].into());
+        st.children.insert(there, vec![theirs].into());
+
+        assert_eq!(
+            st.land(&uid("stand-in"), &uid("made")),
+            Some((top, "old".to_owned()))
+        );
+        assert_eq!(st.children[&top], vec![here]);
+        assert_eq!(st.children[&here], vec![ours, theirs]);
+        assert_eq!(st.entries[&theirs].parent, here);
+        assert_eq!(st.entries[&ours].node.parent_uid, Some(uid("made")));
+        assert!(!st.entries.contains_key(&there));
+
+        assert!(st.unlink_mem(&uid("made")).is_some());
+        assert!(st.children[&top].is_empty());
+        assert_eq!(st.land(&uid("stand-in"), &uid("made")), None);
+    }
+
+    /// A create's row takes its real uid before the tree does. A rename sent in
+    /// between went out without a type, and Drive kept the old one (B365).
+    #[test]
+    fn a_file_the_tree_does_not_have_yet_gets_its_media_type_from_its_row() {
+        let (st, _dir) = state();
+        st.db
+            .upsert_node(&node("f", "root", "f.new", false))
+            .unwrap();
+        st.db.upsert_node(&node("d", "root", "d", true)).unwrap();
+        assert_eq!(
+            st.media_type_renamed(&uid("f"), "f.pdf").as_deref(),
+            Some("application/pdf")
+        );
+        assert_eq!(st.media_type_renamed(&uid("d"), "d.pdf"), None);
+        assert_eq!(st.media_type_renamed(&uid("gone"), "gone.pdf"), None);
     }
 
     /// A node's inode comes from its row's local id, so it is the same in
@@ -1489,6 +1831,20 @@ mod tests {
         assert_eq!(st.entries[&f].parent, dst);
     }
 
+    /// A listing asked of Drive before every listing is dropped may be older
+    /// than what dropped them, as one already in the tree may.
+    #[test]
+    fn dropping_every_listing_reaches_one_on_its_way() {
+        let (mut st, _dir, src, dst) = two_folders();
+        st.children.remove(&dst);
+        let asked = st.listing_asked(dst);
+        let mut dropped = st.invalidate_all_listings();
+        dropped.sort();
+        assert!(dropped.contains(&src) && dropped.contains(&dst));
+        assert!(st.children.is_empty());
+        assert!(st.listing_dropped_since(dst, asked));
+    }
+
     /// A pure rename never leaves the directory, so there is one listing to
     /// drop, not two — and dropping it must not depend on the parents differing.
     #[test]
@@ -1528,6 +1884,43 @@ mod tests {
         assert!(
             db.node_by_uid(&root).unwrap().is_some(),
             "…and must be written by the time the guard is gone"
+        );
+    }
+
+    /// Two guards that change the same row write it in the order they held the
+    /// lock. Written as each guard pleased, the guard that let the lock go first
+    /// could write last, and the row kept the older change: a name a rename had
+    /// just replaced (#320).
+    #[test]
+    fn guards_write_through_in_the_order_they_held_the_lock() {
+        let (st, _dir) = state();
+        let db = st.db.clone();
+        let state = pdfs_core::lockrank::Ranked::new(pdfs_core::lockrank::Rank::State, st);
+        // A listing's worth of rows, so the first guard is still writing when
+        // the second one lets the lock go.
+        let listing: Vec<Node> = (0..5000)
+            .map(|i| node(&format!("g{i}"), "root", &format!("g{i}"), false))
+            .collect();
+        let (first_holds, second_may_lock) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let (state, db) = (&state, &db);
+            scope.spawn(move || {
+                let mut guard = StateGuard::new(state.lock(), db);
+                guard.write_through_all(listing);
+                guard.write_through(node("f", "root", "old", false));
+                first_holds.send(()).unwrap();
+            });
+            // A rename after it, which must be what the row ends up with.
+            scope.spawn(move || {
+                second_may_lock.recv().unwrap();
+                let mut guard = StateGuard::new(state.lock(), db);
+                guard.write_through(node("f", "root", "new", false));
+            });
+        });
+        let row = db.node_by_uid(&uid("f").to_string()).unwrap().unwrap();
+        assert_eq!(
+            row.name, "new",
+            "the row kept the change the lock saw first"
         );
     }
 
@@ -1580,10 +1973,10 @@ mod tests {
 
         // Memory-only children (using intern_mem so DB is not populated yet)
         let f1 = st.intern_mem(folder, node("file1_uid", "dir_uid", "file1.txt", false));
-        st.children.insert(folder, vec![f1]);
+        st.children.insert(folder, vec![f1].into());
         assert!(st.has_children(folder), "has child in memory");
 
-        st.children.insert(folder, vec![]);
+        st.children.insert(folder, vec![].into());
         assert!(!st.has_children(folder), "cleared memory children");
 
         // DB children
@@ -1970,7 +2363,7 @@ mod tests {
             .unwrap();
         st.share_access.insert(virtual_uid.clone(), Access::Viewer);
         let virtual_ino = st.intern(owned_root, virtual_node);
-        st.children.insert(virtual_ino, Vec::new());
+        st.children.insert(virtual_ino, Vec::new().into());
         assert_eq!(st.entries[&virtual_ino].access, Access::Viewer);
 
         let viewer = st.intern(virtual_ino, node("viewer", "sharedwithme", "Viewer", true));
@@ -1989,10 +2382,10 @@ mod tests {
         assert_eq!(st.entries[&unknown].access, Access::Viewer);
         assert_eq!(st.entries[&child].access, Access::Editor);
 
-        st.children
-            .get_mut(&virtual_ino)
-            .unwrap()
-            .extend([viewer, editor, unknown]);
+        let shared = st.children.get_mut(&virtual_ino).unwrap();
+        for ino in [viewer, editor, unknown] {
+            shared.push(ino);
+        }
         let changed = st.hide_shared_root(&uid("editor"));
         assert!(changed.contains(&editor));
         assert!(changed.contains(&child));

@@ -2,12 +2,16 @@
 //! full-text index over names and paths that backs `Request::Search`.
 
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::Db;
-use super::ops::{OP_CREATE, OP_MKDIR, OP_RENAME, local_lid, local_uid, wake_ops_waiting_for_tx};
+use super::ops::{
+    OP_CREATE, OP_MKDIR, OP_RENAME, drop_changes_tx, local_lid, local_uid, parse_sent_to,
+    wake_ops_waiting_for_tx,
+};
 use pdfs_core::{Access, Result};
 use proton_drive_rs::proton_sdk::ids::{LinkId, NodeUid, VolumeId};
 use proton_drive_rs::{Node, NodeKind};
@@ -33,6 +37,25 @@ pub struct SearchHit {
 pub struct PublishedSharedRoot {
     pub node: Node,
     pub access: Access,
+}
+
+/// Delete the row of the node `uid` names, with its search entry and its pin.
+pub(super) fn drop_node_row_tx(tx: &rusqlite::Transaction<'_>, uid: &str) -> Result<()> {
+    let rowid: Option<i64> = tx
+        .query_row(
+            "SELECT rowid FROM nodes WHERE uid = ?1",
+            params![uid],
+            |row| row.get(0),
+        )
+        .optional()?;
+    tx.execute("DELETE FROM nodes WHERE uid = ?1", params![uid])?;
+    if let Some(rowid) = rowid {
+        tx.execute("DELETE FROM nodes_fts WHERE rowid = ?1", params![rowid])?;
+    }
+    // A pin outlives its node otherwise, listed as kept offline with no
+    // path left to unpin it by.
+    tx.execute("DELETE FROM pins WHERE uid = ?1", params![uid])?;
+    Ok(())
 }
 
 impl Db {
@@ -295,40 +318,36 @@ impl Db {
     /// backoff, and the name is free now. It is made due at once
     /// ([`Db::wake_ops_waiting_for`]).
     ///
-    /// Returns the staged blob of the create the trash withdrew, if it kept
-    /// one, for the caller to discard.
-    pub fn complete_trash_op(&self, op_id: i64, uid: &NodeUid) -> Result<Option<String>> {
+    /// What was queued for the node after its trash goes with it. A rename or
+    /// an edit that another thread was about to queue as the file was deleted
+    /// had nothing to change any more, and was tried again for ever
+    /// (`docs/BUGS.md` B398).
+    ///
+    /// Returns the staged blobs these ops kept, and the one of the create the
+    /// trash withdrew, for the caller to discard.
+    pub fn complete_trash_op(&self, op_id: i64, uid: &NodeUid) -> Result<Vec<String>> {
         let uid = uid.to_string();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let (name, blob): (Option<String>, Option<String>) = tx
+        let (name, blob, sent_to): (Option<String>, Option<String>, Option<String>) = tx
             .query_row(
-                "SELECT name, blob_path FROM pending_op WHERE id = ?1",
+                "SELECT name, blob_path, sent_to FROM pending_op WHERE id = ?1",
                 params![op_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .unwrap_or_default();
-        let rowid: Option<i64> = tx
-            .query_row(
-                "SELECT rowid FROM nodes WHERE uid = ?1",
-                params![uid],
-                |row| row.get(0),
-            )
-            .optional()?;
-        tx.execute("DELETE FROM nodes WHERE uid = ?1", params![uid])?;
-        if let Some(rowid) = rowid {
-            tx.execute("DELETE FROM nodes_fts WHERE rowid = ?1", params![rowid])?;
-        }
-        // A pin outlives its node otherwise, listed as kept offline with no
-        // path left to unpin it by.
-        tx.execute("DELETE FROM pins WHERE uid = ?1", params![uid])?;
+        let mut blobs = drop_changes_tx(&tx, &uid)?;
+        blobs.extend(blob);
+        drop_node_row_tx(&tx, &uid)?;
         tx.execute("DELETE FROM pending_op WHERE id = ?1", params![op_id])?;
-        if let Some(name) = name {
+        // The names it held besides its own ([`Db::has_pending_trash_named`]).
+        let sent = parse_sent_to(sent_to.as_deref()).unwrap_or_default();
+        for name in name.into_iter().chain(sent.into_iter().map(|t| t.name)) {
             wake_ops_waiting_for_tx(&tx, &name)?;
         }
         tx.commit()?;
-        Ok(blob)
+        Ok(blobs)
     }
 
     /// Check if a folder node has any non-trashed children in the database.
@@ -565,6 +584,29 @@ impl Db {
         Ok(())
     }
 
+    /// Note that a change to the tree is not in the database: the write failed,
+    /// on a full disk say.
+    pub fn note_lost_tree_write(&self) {
+        self.lost_tree_writes.lost.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Make up for changes to the tree that could not be written, if there are
+    /// any: no folder counts as listed any more, so the next start reads each
+    /// again. Called before the event cursor is stored. Without it a folder
+    /// whose listing an event had dropped could stay listed here, and with the
+    /// cursor past that event nothing named it again (`docs/BUGS.md` B57).
+    pub fn repair_lost_tree_writes(&self) -> Result<()> {
+        let lost = self.lost_tree_writes.lost.load(Ordering::SeqCst);
+        if lost == self.lost_tree_writes.repaired.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.conn
+            .lock()
+            .execute("UPDATE nodes SET listed = 0 WHERE listed <> 0", [])?;
+        self.lost_tree_writes.repaired.store(lost, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Load every persisted node for cold-start hydration of the `State` maps.
     ///
     /// Each node names its parent as the parent's row has it now, found by
@@ -597,13 +639,23 @@ impl Db {
     /// names this way. They loaded every node and parsed its JSON to find
     /// them: 60 MiB for a drive of 59,000 nodes, every five minutes, to find
     /// none on most drives. The name column is read for each row and only a
-    /// match is parsed.
+    /// match is parsed. A file under a folder in the trash is not live.
     pub fn live_files_named_with(&self, fragment: &str) -> Result<Vec<Node>> {
         let conn = self.read()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {NODE_NOW} FROM nodes n LEFT JOIN nodes p ON p.lid = n.parent_lid
               WHERE instr(n.name, ?1) > 0 AND n.is_dir = 0 AND n.trashed = 0
-                AND n.node_json IS NOT NULL"
+                AND n.node_json IS NOT NULL
+                AND NOT EXISTS (
+                  WITH RECURSIVE above(lid, parent_lid, trashed, depth) AS (
+                    SELECT a.lid, a.parent_lid, a.trashed, 0 FROM nodes a WHERE a.lid = n.parent_lid
+                    UNION ALL
+                    SELECT a.lid, a.parent_lid, a.trashed, above.depth + 1
+                      FROM nodes a JOIN above ON a.lid = above.parent_lid
+                     WHERE above.depth < 1024
+                  )
+                  SELECT 1 FROM above WHERE trashed <> 0
+                )"
         ))?;
         let rows = stmt.query_map([fragment], |row| row.get::<_, String>(0))?;
         let mut nodes = Vec::new();
@@ -908,7 +960,7 @@ pub(super) fn node_lid(conn: &rusqlite::Connection, uid: &str) -> Result<Option<
 /// local id: a create that lands gives the row the uid Drive made before the
 /// tree has it, and the tree asks by the stand-in until then (`docs/BUGS.md`
 /// B177).
-fn row_key(uid: &str) -> (&'static str, Value) {
+pub(super) fn row_key(uid: &str) -> (&'static str, Value) {
     match local_lid(uid) {
         Some(lid) => ("lid", Value::Integer(lid)),
         None => ("uid", Value::Text(uid.to_owned())),
@@ -946,7 +998,8 @@ const NODE_NOW: &str = "CASE WHEN p.uid IS NULL OR p.uid = n.parent_uid THEN n.n
 /// (`docs/BUGS.md` B120). The placeholder's own node, readdressed, stands in
 /// until the server's copy is upserted over it. A row the real uid already
 /// has is newer than the placeholder, so its node is kept, under the
-/// placeholder's `lid`: the node was known by that one first.
+/// placeholder's `lid`: the node was known by that one first. Its name and
+/// parent are the ones a rename queued here gives it.
 pub(super) fn adopt_placeholder_row_tx(
     tx: &Transaction<'_>,
     local: &str,
@@ -1003,13 +1056,38 @@ pub(super) fn adopt_placeholder_row_tx(
         "UPDATE nodes SET uid = ?2 WHERE lid = ?1",
         params![lid, real],
     )?;
-    let json = known.and_then(|(_, known_json)| known_json).or(json);
-    let (Some(json), Some(real)) = (json, parse_node_uid(real)) else {
+    let listed = known.and_then(|(_, known_json)| known_json);
+    let from_listing = listed.is_some();
+    let (Some(json), Some(real)) = (listed.or(json), parse_node_uid(real)) else {
         return Ok(());
     };
     let mut node: Node = serde_json::from_str(&json)?;
     node.uid = real;
+    if from_listing && let Some((parent, name)) = queued_move_tx(tx, lid)? {
+        // The listing is newer for what Drive holds, but it was taken before a
+        // rename queued here reached Drive. The rename says where the node is
+        // going, and the folder lists the node there (`overlay_queued`): with
+        // the listed name the row showed it under both (`docs/BUGS.md` B342).
+        node.name = name;
+        if let Some(parent) = parent.as_deref().and_then(parse_node_uid) {
+            node.parent_uid = Some(parent);
+        }
+    }
     upsert_node_tx(tx, &node)
+}
+
+/// The parent and name the newest rename queued on row `lid` gives it.
+fn queued_move_tx(tx: &Transaction<'_>, lid: i64) -> Result<Option<(Option<String>, String)>> {
+    Ok(tx
+        .query_row(
+            "SELECT COALESCE((SELECT uid FROM nodes WHERE lid = pending_op.parent_lid), parent_uid),
+                    name
+             FROM pending_op WHERE lid = ?1 AND kind = ?2 AND name IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+            params![lid, OP_RENAME],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
 }
 
 /// Link the rows that name `uid` as their parent to its new row `lid`: they
@@ -1022,7 +1100,36 @@ fn adopt_children_tx(tx: &Transaction<'_>, uid: &str, lid: i64) -> Result<()> {
     Ok(())
 }
 
-fn upsert_node_tx(tx: &Transaction<'_>, node: &Node) -> Result<()> {
+/// Give the row of node `uid` the name and folder a change just queued for it
+/// has, in the same transaction.
+///
+/// Written after the op, the row kept the old name when the daemon was killed
+/// in between, and nothing gave it the new one: the queue renamed the file on
+/// Drive, and the mount showed the old name from then on (`docs/BUGS.md`
+/// B411).
+pub(super) fn move_row_tx(
+    tx: &Transaction<'_>,
+    uid: &str,
+    parent_uid: &str,
+    name: &str,
+) -> Result<()> {
+    let json: Option<String> = tx
+        .query_row(
+            "SELECT node_json FROM nodes WHERE uid = ?1 AND node_json IS NOT NULL",
+            params![uid],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let (Some(json), Some(parent)) = (json, parse_node_uid(parent_uid)) else {
+        return Ok(());
+    };
+    let mut node: Node = serde_json::from_str(&json)?;
+    node.name = name.to_string();
+    node.parent_uid = Some(parent);
+    upsert_node_tx(tx, &node)
+}
+
+pub(super) fn upsert_node_tx(tx: &Transaction<'_>, node: &Node) -> Result<()> {
     let uid = node.uid.to_string();
     // A node written under its stand-in after it landed is its row, which has
     // the uid Drive gave it by now: written under the stand-in, it would bring
@@ -1270,7 +1377,7 @@ fn node_is_indexable_tx(tx: &Transaction<'_>, uid: &str) -> Result<bool> {
     Ok(indexable == 1)
 }
 
-fn tombstone_subtree_tx(tx: &Transaction<'_>, root_uid: &str) -> Result<()> {
+pub(super) fn tombstone_subtree_tx(tx: &Transaction<'_>, root_uid: &str) -> Result<()> {
     let rows = {
         let mut stmt = tx.prepare(
             "WITH RECURSIVE subtree(rowid, uid, node_json) AS (

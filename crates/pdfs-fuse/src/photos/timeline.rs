@@ -207,62 +207,6 @@ impl Photos {
         }
     }
 
-    /// The towns the photos were taken in, as wire items. A town the bundled
-    /// table no longer knows (the stored id came from an older table) is left
-    /// out rather than shown without a name.
-    pub(crate) fn photo_places(&self, excluded: &str) -> CoreResult<Vec<PlaceInfo>> {
-        let places = self
-            .db
-            .photo_places_visible(excluded)
-            .map_err(CoreError::from)?;
-        Ok(places
-            .into_iter()
-            .filter_map(|place| {
-                let city = pdfs_core::places::city(place.id)?;
-                Some(PlaceInfo {
-                    id: place.id,
-                    name: city.name.to_string(),
-                    country: city.country.to_string(),
-                    latitude: city.latitude,
-                    longitude: city.longitude,
-                    photo_count: place.count,
-                    cover: self.photo_item(place.cover),
-                })
-            })
-            .collect())
-    }
-
-    /// A page of the photos taken in town `id`, as wire items.
-    pub(crate) fn place_photos(
-        &self,
-        id: u32,
-        offset: usize,
-        limit: usize,
-        excluded: &str,
-    ) -> CoreResult<Vec<PhotoItem>> {
-        let photos = self
-            .db
-            .photos_at_place_visible(id, offset, limit, excluded)
-            .map_err(CoreError::from)?;
-        Ok(photos.into_iter().map(|p| self.photo_item(p)).collect())
-    }
-
-    /// Every photo taken in town `id` with its own location, as wire items.
-    pub(crate) fn place_locations(&self, id: u32) -> CoreResult<Vec<PhotoLocation>> {
-        let photos = self
-            .db
-            .photo_locations_at_place(id)
-            .map_err(CoreError::from)?;
-        Ok(photos
-            .into_iter()
-            .map(|(photo, (latitude, longitude))| PhotoLocation {
-                photo: self.photo_item(photo),
-                latitude,
-                longitude,
-            })
-            .collect())
-    }
-
     /// Photos taken on today's date in earlier years, as wire items. Served
     /// from the stored timeline only: the strip is a nicety, not worth a wait
     /// on the network, and the timeline's own load keeps that store fresh.
@@ -370,16 +314,59 @@ impl Photos {
         let total = self.db.photos_count().map_err(CoreError::from)?;
         let skipped = total.saturating_sub(pending.len());
         let mut resolved = 0;
+        // Only a library being read for the first time is worth a progress
+        // bar. A change on Drive marks known photos stale, and reading those
+        // again used to look like the whole library being mapped anew.
+        let first_read = self
+            .db
+            .photos_never_resolved()
+            .is_ok_and(|new| new > TIMELINE_ENRICH_CHUNK);
         let progress = ProgressGuard(&self.jobs.timeline_progress);
-        for (index, chunk) in pending.chunks(TIMELINE_ENRICH_CHUNK).enumerate() {
+        let mut done = 0;
+        while done < pending.len() {
             if self.shutdown.is_stopping() {
                 break;
             }
-            *progress.0.lock() = Some((skipped + index * TIMELINE_ENRICH_CHUNK, total));
+            *progress.0.lock() = first_read.then_some((skipped + done, total));
+            if first_read {
+                // The map shows how far this has got, and what it has found.
+                self.events.publish(&[Topic::Places]);
+            }
+            let size = self
+                .jobs
+                .timeline_chunk
+                .load(Ordering::Relaxed)
+                .clamp(TIMELINE_ENRICH_MIN_CHUNK, TIMELINE_ENRICH_CHUNK);
+            let chunk = &pending[done..pending.len().min(done + size)];
             let uids: Vec<_> = chunk.iter().filter_map(|uid| parse_uid(uid)).collect();
-            let nodes = link::bounded(photos.enumerate_nodes(&uids))
-                .await
-                .map_err(|e| CoreError::from_api(&e, "read photo metadata"))?;
+            let asked = Instant::now();
+            let nodes =
+                match link::bounded_by(crate::BATCH_CALL_TIMEOUT, photos.enumerate_nodes(&uids))
+                    .await
+                {
+                    Ok(nodes) => nodes,
+                    // Unlocking each photo's keys and name is the slow part, and on
+                    // a slow CPU a full chunk takes longer than the limit. Retry
+                    // the same photos in a smaller chunk instead of failing the
+                    // refresh, which would redo them all at the next poll (#347).
+                    Err(e) if link::is_no_answer(&e) && size > TIMELINE_ENRICH_MIN_CHUNK => {
+                        let smaller = (size / 2).max(TIMELINE_ENRICH_MIN_CHUNK);
+                        self.jobs.timeline_chunk.store(smaller, Ordering::Relaxed);
+                        warn!(
+                            photos = size,
+                            next = smaller,
+                            "reading photo metadata ran out of time; asking for fewer at once"
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(CoreError::from_api(&e, "read photo metadata")),
+                };
+            if size < TIMELINE_ENRICH_CHUNK && asked.elapsed() < crate::BATCH_CALL_TIMEOUT / 4 {
+                self.jobs
+                    .timeline_chunk
+                    .store((size * 2).min(TIMELINE_ENRICH_CHUNK), Ordering::Relaxed);
+            }
+            done += chunk.len();
             let rows: Vec<_> = nodes
                 .into_iter()
                 .filter_map(|node| {
@@ -414,6 +401,29 @@ impl Photos {
                 return Err(CoreError::remote(
                     "Photos changed during the refresh. Try again shortly.",
                 ));
+            }
+            // A photo Drive names but gives nothing readable for would be asked
+            // for again at every poll.
+            let answered: HashSet<&str> = rows.iter().map(|row| row.uid.as_str()).collect();
+            let unanswered: Vec<&str> = chunk
+                .iter()
+                .map(String::as_str)
+                .filter(|uid| !answered.contains(uid))
+                .collect();
+            if !unanswered.is_empty() {
+                debug!(
+                    photos = unanswered.len(),
+                    "photos without readable metadata"
+                );
+                if !self
+                    .db
+                    .photos_settle_at(generation, &unanswered, now_ms())
+                    .map_err(CoreError::from)?
+                {
+                    return Err(CoreError::remote(
+                        "Photos changed during the refresh. Try again shortly.",
+                    ));
+                }
             }
             resolved += rows.len();
         }
@@ -478,8 +488,26 @@ impl Photos {
                 // Only a refresh that landed: a front-end re-reading after a failed
                 // one would find the timeline still stale and start another.
                 match refreshed {
-                    Ok(_) => this.events.publish(&[Topic::Photos]),
-                    Err(e) => warn!(error = %e, "background timeline refresh failed"),
+                    Ok(_) => {
+                        *this.jobs.timeline_retry.lock() = (0, None);
+                        if let Err(error) = this.adopt_gallery_locations() {
+                            debug!(%error, "Proton Gallery's photo locations were not taken over");
+                        }
+                        this.events.publish(&[Topic::Photos]);
+                    }
+                    Err(e) => {
+                        let pause = {
+                            let mut retry = this.jobs.timeline_retry.lock();
+                            let pause = timeline_retry_pause(retry.0);
+                            *retry = (retry.0.saturating_add(1), Some(Instant::now() + pause));
+                            pause
+                        };
+                        warn!(
+                            error = %e,
+                            retry_in_s = pause.as_secs(),
+                            "background timeline refresh failed"
+                        );
+                    }
                 }
             });
     }
@@ -495,6 +523,21 @@ impl Photos {
 
     /// Whether a timeline refresh is running. A front-end that asked for one
     /// watches this to know when the new timeline is worth re-reading.
+    /// [`spawn_timeline_refresh`](Self::spawn_timeline_refresh) for the event
+    /// loop, which asks every poll while photos still need metadata: after a
+    /// failed refresh it waits out a pause that doubles with each failure.
+    pub(crate) fn spawn_timeline_refresh_when_due(&self) {
+        let due = self
+            .jobs
+            .timeline_retry
+            .lock()
+            .1
+            .is_none_or(|at| Instant::now() >= at);
+        if due {
+            self.spawn_timeline_refresh();
+        }
+    }
+
     pub(crate) fn timeline_refreshing(&self) -> bool {
         self.jobs.timeline_refreshing.load(Ordering::SeqCst)
     }
@@ -519,5 +562,29 @@ impl Photos {
             .store(uid, mtime, size, &bytes)
             .map_err(|e| CoreError::internal(format!("cache store: {e}")))?;
         Ok(self.cache.content_path(uid))
+    }
+}
+
+/// The pause before the next background timeline refresh after `failures`
+/// failed ones in a row: 30 s, doubling, at most [`TIMELINE_RETRY_MAX`].
+fn timeline_retry_pause(failures: u32) -> Duration {
+    Duration::from_secs(30)
+        .saturating_mul(1u32 << failures.min(16))
+        .min(TIMELINE_RETRY_MAX)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    /// B347: a refresh that keeps failing is retried less and less often,
+    /// instead of at every poll.
+    #[test]
+    fn failed_timeline_refreshes_back_off_to_half_an_hour() {
+        assert_eq!(timeline_retry_pause(0), Duration::from_secs(30));
+        assert_eq!(timeline_retry_pause(1), Duration::from_secs(60));
+        assert_eq!(timeline_retry_pause(5), Duration::from_secs(960));
+        assert_eq!(timeline_retry_pause(6), TIMELINE_RETRY_MAX);
+        assert_eq!(timeline_retry_pause(u32::MAX), TIMELINE_RETRY_MAX);
     }
 }

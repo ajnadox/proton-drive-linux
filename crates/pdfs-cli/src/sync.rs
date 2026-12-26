@@ -442,11 +442,7 @@ pub(super) fn cmd_sync_restore(yes: bool, device: Option<String>) -> Result<()> 
             items: chosen,
         },
         None => CtlRequest::RestoreSyncFolders { items: chosen },
-    })?)?;
-    // The daemon acks before it works, so the outcome, and any folder it had
-    // to skip, only shows up later.
-    println!("Run `pdfs activity` to see which folders were restored.");
-    Ok(())
+    })?)
 }
 
 /// Expand a leading `~` in a hand-typed path. The daemon requires an absolute
@@ -795,6 +791,16 @@ pub(super) fn engine_health(
             format!(
                 "{} panicked since the daemon started; the journal has the panic",
                 sync.panics
+            ),
+        ));
+    }
+    for path in &sync.unwatched {
+        findings.push((
+            DiagnoseLevel::Warn,
+            "  sync watch",
+            format!(
+                "{path} cannot be watched; its changes are found every two minutes. Raising \
+                 fs.inotify.max_user_watches or max_user_instances usually helps"
             ),
         ));
     }

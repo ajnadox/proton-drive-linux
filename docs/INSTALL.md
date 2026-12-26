@@ -20,6 +20,7 @@ again.
 | [Fedora 44 or newer](#fedora-44-or-newer) | COPR repository `narl-rs/proton-drive-linux` | With `dnf upgrade` |
 | [Arch Linux](#arch-linux-aur) | `proton-drive-for-linux` in the AUR | With your AUR helper |
 | [Debian, Ubuntu 24.04 or newer](#debian-and-ubuntu-2404-or-newer) | `.deb` from the release page | Download each release |
+| [openSUSE Tumbleweed and Slowroll](#opensuse-tumbleweed-and-slowroll) | OBS repository `home:narrrl:proton-drive-linux` | With `zypper up` |
 | [NixOS](#nixos-flake) | The flake in this repository | With `nix flake update` |
 | [Fedora Atomic](#fedora-atomic-silverblue-kinoite-bazzite-bluefin) (Silverblue, Kinoite, Bazzite, Bluefin) | Home-directory tarball or COPR package layered with `rpm-ostree` | Rerun the tarball installer or use `rpm-ostree upgrade` |
 | [Anything else](#other-distributions), immutable ones included | `.tar.gz` from the release page, installed into your home folder by its `install.sh`, or [build from source](#build-from-source) | Run the new release's `install.sh` |
@@ -103,7 +104,7 @@ That URL follows `main`. To stay on releases, pin the input to a release tag ins
 the tag to update:
 
 ```nix
-inputs.proton-drive-linux.url = "github:narrrl/proton-drive-linux/v4.4.0";
+inputs.proton-drive-linux.url = "github:narrrl/proton-drive-linux/v4.5.0";
 ```
 
 Each release tag is built with Nix before the release is published.
@@ -139,6 +140,20 @@ The mount needs the setuid `fusermount3` from NixOS (`programs.fuse.enable`, on 
 the module) and a Secret Service such as GNOME Keyring or KWallet. To leave out ffmpeg, and with
 it video thumbnails, override the package with `withFfmpeg = false`. The recipe is in
 [`packaging/nix/`](../packaging/nix/).
+
+### openSUSE (Tumbleweed and Slowroll)
+
+Add the [OBS repository](https://build.opensuse.org/project/show/home:narrrl:proton-drive-linux)
+once, and install the package from it:
+
+```bash
+sudo zypper addrepo https://download.opensuse.org/repositories/home:/narrrl:/proton-drive-linux/openSUSE_Tumbleweed/home:narrrl:proton-drive-linux.repo
+sudo zypper install proton-drive-linux
+```
+
+zypper asks you to trust the repository's key the first time. `sudo zypper up` then brings
+each release. On Slowroll, replace `openSUSE_Tumbleweed` with `openSUSE_Slowroll` in the URL.
+Leap is not supported: its Rust is too old to build the client.
 
 ### Fedora Atomic (Silverblue, Kinoite, Bazzite, Bluefin)
 
@@ -287,6 +302,7 @@ browser, solve it, then press Enter.
 | Installed from | Update with |
 |---|---|
 | COPR (Fedora) | `sudo dnf upgrade` |
+| OBS (openSUSE) | `sudo zypper up` |
 | AUR | `paru -Syu`, or your AUR helper's equivalent |
 | Nix flake | `nix flake update proton-drive-linux`, or change the pinned tag, then rebuild |
 | Fedora Atomic | `rpm-ostree upgrade`, then reboot |
@@ -337,6 +353,7 @@ open in an older release, so going back to an older version means clearing the l
    | Installed from | Remove with |
    |---|---|
    | COPR (Fedora) | `sudo dnf remove proton-drive-linux`, then `sudo dnf copr remove narl-rs/proton-drive-linux` |
+   | OBS (openSUSE) | `sudo zypper remove proton-drive-linux`, then `sudo zypper removerepo home_narrrl_proton-drive-linux` |
    | Release `.rpm` | `sudo dnf remove proton-drive-linux` |
    | `.deb` | `sudo apt remove proton-drive-linux` |
    | AUR | `sudo pacman -R proton-drive-for-linux` (or the `-bin` or `-git` package) |

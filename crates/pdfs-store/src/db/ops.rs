@@ -8,8 +8,9 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::Db;
-use super::nodes::{adopt_placeholder_row_tx, node_lid};
+use super::nodes::{adopt_placeholder_row_tx, node_lid, row_key, upsert_node_tx};
 use pdfs_core::Result;
+use proton_drive_rs::Node;
 
 /// The `kind` of a [`PendingOp`] that uploads a staged file as a new revision.
 pub const OP_REVISION: &str = "revision";
@@ -267,6 +268,12 @@ const PARENT_NOW: &str =
 /// Whether any queued move takes a node out of the folder `source.uid`.
 /// A move updates the local node tree immediately, so its original parent
 /// comes from the queue, including while a worker is sending it to Drive.
+///
+/// So does a create that was sent into the folder and has another place by
+/// now. If its answer was lost, its file is in the folder and has to move out
+/// first: trashed with it, the file could never be moved again
+/// (`docs/BUGS.md` B405). A create that wants the folder's own name waits for
+/// the trash instead, and makes its file anew.
 const MOVES_OUT_OF_FOLDER: &str = "
     COALESCE((SELECT is_dir FROM nodes WHERE uid = source.uid), 1) = 1
     AND EXISTS (
@@ -285,6 +292,14 @@ const MOVES_OUT_OF_FOLDER: &str = "
           AND move.parent_uid IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM folders f
                           WHERE f.lid = move.parent_lid OR f.uid = move.parent_uid)
+        UNION ALL
+        SELECT 1 FROM pending_op AS made,
+                      json_each(CASE WHEN json_valid(made.sent_to) THEN made.sent_to END) AS sent
+        WHERE made.kind IN ('create', 'mkdir')
+          AND json_extract(sent.value, '$[0]') IN (SELECT uid FROM folders)
+          AND made.name IS NOT (SELECT name FROM nodes WHERE uid = source.uid)
+          AND NOT EXISTS (SELECT 1 FROM folders f
+                          WHERE f.lid = made.parent_lid OR f.uid = made.parent_uid)
     )";
 
 /// The `WHERE` terms for a row a drain worker may claim once it falls due: not
@@ -317,15 +332,73 @@ fn claimable() -> String {
 pub const LOCAL_VOLUME: &str = "local";
 
 /// One place a queued create was sent, with when it first was.
-struct SentTarget {
+pub(super) struct SentTarget {
     parent: String,
-    name: String,
+    pub(super) name: String,
     at_ms: Option<i64>,
+}
+
+/// [`Db::enqueue_op`] within a transaction.
+fn enqueue_op_tx(tx: &rusqlite::Transaction<'_>, op: &PendingOp) -> Result<(i64, Option<String>)> {
+    let superseded: Option<String> = if op_supersedes(&op.kind) {
+        let lid = node_lid(tx, &op.uid)?;
+        let same = format!(
+            "{} AND kind = ?2 AND (kind <> ?3 OR claimed_at = 0)",
+            on_node(4)
+        );
+        let blob: Option<String> = tx
+            .query_row(
+                &format!("SELECT blob_path FROM pending_op WHERE {same}"),
+                params![op.uid, op.kind, OP_RENAME, lid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        tx.execute(
+            &format!("DELETE FROM pending_op WHERE {same}"),
+            params![op.uid, op.kind, OP_RENAME, lid],
+        )?;
+        blob
+    } else {
+        None
+    };
+    tx.execute(
+        "INSERT INTO pending_op
+           (kind, uid, parent_uid, name, blob_path, meta_json, created_at, next_attempt_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            op.kind,
+            op.uid,
+            op.parent_uid,
+            op.name,
+            op.blob_path,
+            op.meta_json,
+            op.created_at,
+            op.next_attempt_at
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    fill_op_lids(tx, id)?;
+    Ok((id, superseded))
+}
+
+/// Drop the renames and edits queued for `uid`, and return their blobs.
+pub(super) fn drop_changes_tx(tx: &rusqlite::Transaction<'_>, uid: &str) -> Result<Vec<String>> {
+    let lid = node_lid(tx, uid)?;
+    let mut stmt = tx.prepare(&format!(
+        "DELETE FROM pending_op WHERE {} AND kind IN (?2, ?4) RETURNING blob_path",
+        on_node(3)
+    ))?;
+    let blobs = stmt.query_map(params![uid, OP_RENAME, lid, OP_REVISION], |r| {
+        r.get::<_, Option<String>>(0)
+    })?;
+    let blobs: Vec<Option<String>> = blobs.collect::<std::result::Result<_, _>>()?;
+    Ok(blobs.into_iter().flatten().collect())
 }
 
 /// The `sent_to` column: `[[parent, name, at_ms], …]`, or `[[parent, name], …]`
 /// as written before the time was kept. `None` when it does not parse.
-fn parse_sent_to(json: Option<&str>) -> Option<Vec<SentTarget>> {
+pub(super) fn parse_sent_to(json: Option<&str>) -> Option<Vec<SentTarget>> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Entry {
@@ -461,6 +534,11 @@ pub struct PendingCounts {
     pub last_error: Option<String>,
 }
 
+/// What the drain records as an op's last error when it waited for a name a
+/// queued change of ours has yet to free. [`Db::has_pending_move_from_not_waiting`]
+/// reads it back to tell a rename that is itself waiting for a name.
+pub const NAME_HELD_ERROR: &str = "is still held by a node whose trash or rename is queued";
+
 /// Failed attempts after which an op is reported as failing rather than merely
 /// retrying. Six is where the backoff has reached its ceiling, so an op past it
 /// is retrying at the slowest rate it ever will and has been for minutes.
@@ -478,6 +556,59 @@ pub struct CreateLanding<'a> {
     /// The parent and name the node has on Drive. They differ from `sent`
     /// when the name was taken or the folder was gone.
     pub landed: (&'a str, &'a str),
+    /// The revision of the file the create made, as far as the drain knows it.
+    pub revision: Option<&'a str>,
+}
+
+pub(super) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_millis() as i64)
+}
+
+/// [`Db::set_own_sealed_rev`] on a connection or in a transaction.
+fn set_own_sealed_rev_in(
+    conn: &rusqlite::Connection,
+    uid: &str,
+    revision_id: &str,
+    now_ms: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO own_sealed_rev (uid, revision_id, sealed_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(uid) DO UPDATE SET
+           revision_id = excluded.revision_id,
+           sealed_at   = excluded.sealed_at",
+        params![uid, revision_id, now_ms],
+    )?;
+    conn.execute(
+        "DELETE FROM own_sealed_rev WHERE sealed_at < ?1",
+        params![now_ms - OWN_SEALED_TTL_MS],
+    )?;
+    Ok(())
+}
+
+/// The `sync_state` keys that say which blob a create landed with, by the
+/// stand-in the file had until then: from the first up to the second.
+const LANDED_BLOB: (&str, &str) = ("landed_blob:", "landed_blob;");
+
+/// How long that is kept. It is for a write staged as the create lands, which
+/// is queued in moments, or never if the daemon is killed.
+const LANDED_BLOB_TTL_MS: i64 = 60_000;
+
+fn note_landed_blob_tx(tx: &rusqlite::Transaction<'_>, local: &str, blob: &str) -> Result<()> {
+    let now = now_ms();
+    tx.execute(
+        "DELETE FROM sync_state
+         WHERE key >= ?1 AND key < ?2 AND CAST(value AS INTEGER) < ?3",
+        params![LANDED_BLOB.0, LANDED_BLOB.1, now - LANDED_BLOB_TTL_MS],
+    )?;
+    tx.execute(
+        "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![format!("{}{local}", LANDED_BLOB.0), format!("{now} {blob}")],
+    )?;
+    Ok(())
 }
 
 /// What became of a queued create when it landed, from [`Db::finish_create`].
@@ -531,19 +662,27 @@ impl Db {
     /// later op can run first and find the name still taken; this tells it to
     /// wait for the trash rather than land under a conflict name. Older rows
     /// whose node and parent are unknown are matched by name alone.
+    ///
+    /// A trash that took the place of a rename holds the rename's target as
+    /// well, which that rename may have reached (`docs/BUGS.md` B358).
     pub fn has_pending_trash_named(&self, name: &str, parent_uid: Option<&str>) -> Result<bool> {
         let conn = self.read()?;
         conn.query_row(
             "SELECT EXISTS(
                     SELECT 1 FROM pending_op AS p
-                    WHERE p.kind = ?1 AND p.name = ?2
-                      AND (?3 IS NULL OR ?3 = COALESCE(
+                    WHERE p.kind = ?1
+                      AND ((p.name = ?2
+                        AND (?3 IS NULL OR ?3 = COALESCE(
                           (SELECT uid FROM nodes WHERE lid = p.parent_lid),
                           p.parent_uid,
                           (SELECT COALESCE(parent.uid, n.parent_uid)
                            FROM nodes n LEFT JOIN nodes parent ON parent.lid = n.parent_lid
                            WHERE n.uid = p.uid),
-                          ?3))
+                          ?3)))
+                       OR (json_valid(p.sent_to) AND EXISTS(
+                         SELECT 1 FROM json_each(p.sent_to) AS sent
+                         WHERE json_extract(sent.value, '$[1]') = ?2
+                           AND (?3 IS NULL OR json_extract(sent.value, '$[0]') = ?3))))
                  )",
             params![OP_TRASH, name, parent_uid],
             |row| row.get(0),
@@ -583,6 +722,69 @@ impl Db {
         .map_err(Into::into)
     }
 
+    /// Drop the renames and edits queued for `uid`, a file deleted here.
+    /// Returns their staged blobs, for the caller to discard.
+    pub fn drop_changes(&self, uid: &str) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let blobs = drop_changes_tx(&tx, uid)?;
+        tx.commit()?;
+        Ok(blobs)
+    }
+
+    /// What a listing of `parent_uid` must leave out for the queued trashes:
+    /// the names a withdrawn create holds there ([`Db::has_withdrawn_create`])
+    /// and the uid of every node a queued trash takes away.
+    ///
+    /// A create withdrawn while it was on the wire may have made its node on
+    /// Drive before its answer arrived. A listing taken then has that node
+    /// under a uid nothing here knows yet, and the file the user deleted
+    /// came back (`docs/BUGS.md` B343). Once the answer lands the trash holds
+    /// the node's real uid until it is retired.
+    pub fn queued_trashes_in(
+        &self,
+        parent_uid: &str,
+    ) -> Result<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )> {
+        let conn = self.read()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT uid, {PARENT_NOW}, name, sent_to FROM pending_op WHERE kind = ?1"
+        ))?;
+        let rows = stmt.query_map(params![OP_TRASH], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut names = std::collections::HashSet::new();
+        let mut uids = std::collections::HashSet::new();
+        let local = format!("{LOCAL_VOLUME}~");
+        for row in rows {
+            let (uid, parent, name, sent_to) = row?;
+            if !uid.starts_with(&local) {
+                uids.insert(uid);
+                continue;
+            }
+            if parent.as_deref() == Some(parent_uid)
+                && let Some(name) = name
+            {
+                names.insert(name);
+            }
+            names.extend(
+                parse_sent_to(sent_to.as_deref())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|target| target.parent == parent_uid)
+                    .map(|target| target.name),
+            );
+        }
+        Ok((names, uids))
+    }
+
     /// Whether a queued create other than `except` was sent to `parent_uid`
     /// under `name` ([`Db::note_create_target`]).
     ///
@@ -609,19 +811,104 @@ impl Db {
         .map_err(Into::into)
     }
 
+    /// The blob the create of the stand-in `local` landed with, if that was
+    /// just before the last run ended. Empty for a file that landed empty.
+    pub fn landed_blob(&self, local: &str) -> Result<Option<String>> {
+        let noted = self.state_str(&format!("{}{local}", LANDED_BLOB.0))?;
+        Ok(noted.and_then(|noted| noted.split_once(' ').map(|(_, blob)| blob.to_string())))
+    }
+
+    /// Forget every [`Db::landed_blob`], once a start has used them.
+    pub fn forget_landed_blobs(&self) -> Result<()> {
+        self.conn.lock().execute(
+            "DELETE FROM sync_state WHERE key >= ?1 AND key < ?2",
+            params![LANDED_BLOB.0, LANDED_BLOB.1],
+        )?;
+        Ok(())
+    }
+
+    /// The local ids of the nodes a queued create may have made without its
+    /// answer arriving: each is where the create was sent, under the name it
+    /// was sent with, and was first heard of after the file was made here.
+    ///
+    /// Local ids only grow, so a node known before the file has a lower one. A
+    /// node with a change queued, or with a revision made here, is known for
+    /// what it is.
+    pub fn maybe_made_unanswered(&self) -> Result<Vec<i64>> {
+        let conn = self.read()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT DISTINCT n.lid
+             FROM pending_op AS made,
+                  json_each(CASE WHEN json_valid(made.sent_to) THEN made.sent_to END) AS sent
+             JOIN nodes AS n ON n.name = json_extract(sent.value, '$[1]')
+                            AND n.parent_uid = json_extract(sent.value, '$[0]')
+             WHERE made.uid LIKE '{LOCAL_VOLUME}~%'
+               AND n.uid NOT LIKE '{LOCAL_VOLUME}~%'
+               AND n.lid > CAST(substr(made.uid, {n}) AS INTEGER)
+               AND NOT EXISTS (SELECT 1 FROM pending_op AS op
+                               WHERE op.uid = n.uid OR op.lid = n.lid)
+               AND NOT EXISTS (SELECT 1 FROM own_sealed_rev AS ours WHERE ours.uid = n.uid)",
+            n = LOCAL_VOLUME.len() + 2,
+        ))?;
+        let lids = stmt.query_map([], |row| row.get(0))?;
+        Ok(lids.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Whether a queued op other than `except` is to give a node `name`.
+    pub fn has_op_wanting(&self, name: &str, except: i64) -> Result<bool> {
+        let conn = self.read()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_op
+                           WHERE kind IN (?1, ?2, ?3) AND name = ?4 AND id <> ?5)",
+            params![OP_RENAME, OP_CREATE, OP_MKDIR, name, except],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
+    /// Record that the node of queued rename `id` was moved out of the way to
+    /// `parent` and `name`, from where the rename still has to take it. Its
+    /// wait for a name starts again.
+    pub fn note_stepped_aside(&self, id: i64, parent: &str, name: &str) -> Result<()> {
+        let meta = serde_json::to_string(&RenameMeta {
+            original_parent_uid: parent.to_string(),
+            original_name: Some(name.to_string()),
+        })?;
+        self.conn.lock().execute(
+            "UPDATE pending_op SET meta_json = ?2, attempts = 0 WHERE id = ?1 AND kind = ?3",
+            params![id, meta, OP_RENAME],
+        )?;
+        Ok(())
+    }
+
     /// Whether a queued rename moves a node away from `name`.
     ///
     /// Like a queued trash ([`Db::has_pending_trash_named`]) it frees the name
     /// once it lands, so an op that wants the name can wait for it. A create
-    /// renamed while it was on the wire queues one (`Db::finish_create`).
-    pub fn has_pending_move_from(&self, name: &str) -> Result<bool> {
+    /// renamed while it was on the wire queues one (`Db::finish_create`). Not
+    /// `except`, the op that wants the name: a move to another folder keeps it.
+    pub fn has_pending_move_from(&self, name: &str, except: i64) -> Result<bool> {
         let conn = self.read()?;
         conn.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM pending_op WHERE {MOVES_FROM})"),
-            params![OP_RENAME, name],
+            &format!("SELECT EXISTS(SELECT 1 FROM pending_op WHERE id <> ?3 AND {MOVES_FROM})"),
+            params![OP_RENAME, name, except],
             |row| row.get(0),
         )
         .map_err(Into::into)
+    }
+
+    /// The queued renames that move a node away from `name` into a folder that
+    /// is not on Drive yet, as op id and uid of the node.
+    pub fn moves_from_waiting_for_folder(&self, name: &str) -> Result<Vec<(i64, String)>> {
+        let conn = self.read()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, uid FROM pending_op
+             WHERE {MOVES_FROM} AND {PARENT_NOW} LIKE '{LOCAL_VOLUME}~%'"
+        ))?;
+        let rows = stmt.query_map(params![OP_RENAME, name], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Make the ops that failed because `name` was held due at once, now that
@@ -677,47 +964,40 @@ impl Db {
     pub fn enqueue_op(&self, op: &PendingOp) -> Result<(i64, Option<String>)> {
         let mut conn = self.durable()?;
         let tx = conn.transaction()?;
-        let superseded: Option<String> = if op_supersedes(&op.kind) {
-            let lid = node_lid(&tx, &op.uid)?;
-            let same = format!(
-                "{} AND kind = ?2 AND (kind <> ?3 OR claimed_at = 0)",
-                on_node(4)
-            );
-            let blob: Option<String> = tx
-                .query_row(
-                    &format!("SELECT blob_path FROM pending_op WHERE {same}"),
-                    params![op.uid, op.kind, OP_RENAME, lid],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            tx.execute(
-                &format!("DELETE FROM pending_op WHERE {same}"),
-                params![op.uid, op.kind, OP_RENAME, lid],
-            )?;
-            blob
-        } else {
-            None
-        };
-        tx.execute(
-            "INSERT INTO pending_op
-               (kind, uid, parent_uid, name, blob_path, meta_json, created_at, next_attempt_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                op.kind,
-                op.uid,
-                op.parent_uid,
-                op.name,
-                op.blob_path,
-                op.meta_json,
-                op.created_at,
-                op.next_attempt_at
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        fill_op_lids(&tx, id)?;
+        let queued = enqueue_op_tx(&tx, op)?;
+        if op.kind == OP_RENAME
+            && let (Some(parent), Some(name)) = (&op.parent_uid, &op.name)
+        {
+            super::nodes::move_row_tx(&tx, &op.uid, parent, name)?;
+        }
         tx.commit()?;
-        Ok((id, superseded))
+        Ok(queued)
+    }
+
+    /// Queue `op`, the create or mkdir that makes `node` on Drive, and give
+    /// the node's row its content with it.
+    ///
+    /// Written after the op, the content was missing when the daemon was
+    /// killed in between. The queue then made a file the next start did not
+    /// know, and saving the file again made a second one under a conflict
+    /// name (`docs/BUGS.md` B399).
+    ///
+    /// A new folder is listed and empty from the start, and the row says so
+    /// for the same reason (B401).
+    pub fn enqueue_new_node(&self, op: &PendingOp, node: &Node) -> Result<i64> {
+        let mut conn = self.durable()?;
+        let tx = conn.transaction()?;
+        upsert_node_tx(&tx, node)?;
+        if op.kind == OP_MKDIR {
+            let (key, uid) = row_key(&op.uid);
+            tx.execute(
+                &format!("UPDATE nodes SET listed = 1 WHERE {key} = ?1"),
+                params![uid],
+            )?;
+        }
+        let (id, _) = enqueue_op_tx(&tx, op)?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Atomically replace every queued operation for `uid` and its queued
@@ -743,23 +1023,36 @@ impl Db {
         let lid = node_lid(&tx, uid)?;
         // A stand-in has no place on Drive to keep: a create of it that may
         // have landed is looked for where it was sent ([`drop_doomed_ops`]).
-        let renamed: Option<String> = if uid.starts_with(&format!("{LOCAL_VOLUME}~")) {
-            None
+        type Rename = (Option<String>, Option<String>, Option<String>);
+        let renames: Vec<Rename> = if uid.starts_with(&format!("{LOCAL_VOLUME}~")) {
+            Vec::new()
         } else {
-            tx.query_row(
-                &format!(
-                    "SELECT meta_json FROM pending_op WHERE {} AND kind = ?2
-                     ORDER BY id LIMIT 1",
-                    on_node(3)
-                ),
-                params![uid, OP_RENAME, lid],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten()
+            let mut stmt = tx.prepare(&format!(
+                "SELECT meta_json, {PARENT_NOW}, name FROM pending_op
+                 WHERE {} AND kind = ?2 ORDER BY id",
+                on_node(3)
+            ))?;
+            let rows = stmt.query_map(params![uid, OP_RENAME, lid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
         };
-        let on_drive = renamed
-            .and_then(|json| serde_json::from_str::<RenameMeta>(&json).ok())
+        // One on the wire may land before the trash does, and then the node
+        // holds the name it was renamed to: a rename onto that name found it
+        // taken by nothing queued and landed under a conflict name
+        // (`docs/BUGS.md` B358).
+        let targets: Vec<(&str, &str)> = renames
+            .iter()
+            .filter_map(|(_, parent, name)| Some((parent.as_deref()?, name.as_deref()?)))
+            .collect();
+        let sent_to = match targets.is_empty() {
+            true => None,
+            false => Some(serde_json::to_string(&targets)?),
+        };
+        let on_drive = renames
+            .first()
+            .and_then(|(meta, ..)| meta.as_deref())
+            .and_then(|json| serde_json::from_str::<RenameMeta>(json).ok())
             .and_then(|meta| Some((meta.original_name?, meta.original_parent_uid)))
             .filter(|(_, parent)| !parent.starts_with(&format!("{LOCAL_VOLUME}~")));
         let (name, parent) = match &on_drive {
@@ -769,9 +1062,10 @@ impl Db {
         let blobs = drop_doomed_ops(&tx, uid)?;
         tx.execute(
             "INSERT INTO pending_op
-               (kind, uid, parent_uid, name, blob_path, meta_json, created_at, next_attempt_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, 0)",
-            params![OP_TRASH, uid, parent, name, created_at],
+               (kind, uid, parent_uid, name, blob_path, meta_json, created_at, next_attempt_at,
+                sent_to)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, 0, ?6)",
+            params![OP_TRASH, uid, parent, name, created_at, sent_to],
         )?;
         let id = tx.last_insert_rowid();
         fill_op_lids(&tx, id)?;
@@ -891,14 +1185,11 @@ impl Db {
             return Ok(CreateRetired::Withdrawn { trash: id });
         }
         if row.is_none() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(1, |d| d.as_millis() as i64);
             tx.execute(
                 "INSERT INTO pending_op
                    (kind, uid, parent_uid, name, created_at, next_attempt_at, claimed_at)
                  VALUES (?1, ?2, NULL, ?3, ?4, 0, ?4)",
-                params![OP_TRASH, real, landing.landed.1, now],
+                params![OP_TRASH, real, landing.landed.1, now_ms()],
             )?;
             let trash = tx.last_insert_rowid();
             fill_op_lids(&tx, trash)?;
@@ -952,11 +1243,49 @@ impl Db {
             fill_op_lids(&tx, tx.last_insert_rowid())?;
         }
         adopt_placeholder_row_tx(&tx, local, real)?;
+        // With the op gone, nothing else says that the file's revision is ours
+        // until Drive is read back. A daemon killed before that took a write
+        // to the file for an edit of another device's (`docs/BUGS.md` B394).
+        if let Some(revision) = landing.revision {
+            set_own_sealed_rev_in(&tx, real, revision, now_ms())?;
+        }
+        note_landed_blob_tx(&tx, local, uploaded.unwrap_or_default())?;
         tx.commit()?;
         Ok(match newer {
             Some((blob, meta)) => CreateRetired::Newer { blob, meta },
             None => CreateRetired::Landed,
         })
+    }
+
+    /// Point the trash a withdrawn create left at `real`, the node that create
+    /// made in `parent` under `name`, now that the drain found it. The row of
+    /// its stand-in `local` goes: nothing names it after this.
+    ///
+    /// Until then the trash names only the create's stand-in, and each attempt
+    /// looks for the node. One that found it and got no answer from Drive had
+    /// hidden the node here, so the next one passed over it and took the
+    /// create for one that never landed (`docs/BUGS.md` B349). The folder and
+    /// name are the node's, which a rename after the create was sent may
+    /// differ from: a new file under the name waits for this trash.
+    pub fn point_trash_at(
+        &self,
+        id: i64,
+        local: &str,
+        real: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<()> {
+        let mut conn = self.durable()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE pending_op SET uid = ?2, parent_uid = ?3, name = ?4
+             WHERE id = ?1 AND kind = ?5",
+            params![id, real, parent, name, OP_TRASH],
+        )?;
+        super::nodes::drop_node_row_tx(&tx, local)?;
+        fill_op_lids(&tx, id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Record that queued create `id` is sending a blob with SHA-1 `sha`.
@@ -1137,10 +1466,11 @@ impl Db {
     /// name it no longer wants, such as one held by a queued change. A parked
     /// create stays parked.
     pub fn rewrite_op_target(&self, uid: &str, parent_uid: &str, name: &str) -> Result<bool> {
-        let conn = self.durable()?;
-        let lid = node_lid(&conn, uid)?;
-        let parent_lid = node_lid(&conn, parent_uid)?;
-        let n = conn.execute(
+        let mut conn = self.durable()?;
+        let tx = conn.transaction()?;
+        let lid = node_lid(&tx, uid)?;
+        let parent_lid = node_lid(&tx, parent_uid)?;
+        let n = tx.execute(
             &format!(
                 "UPDATE pending_op
                  SET parent_uid = ?2, name = ?3, parent_lid = ?7,
@@ -1151,6 +1481,27 @@ impl Db {
             params![
                 uid, parent_uid, name, OP_CREATE, OP_MKDIR, PARK_UNTIL, parent_lid, lid
             ],
+        )?;
+        if n > 0 {
+            super::nodes::move_row_tx(&tx, uid, parent_uid, name)?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Make the queued create of `uid` due now: the file was closed, and no
+    /// bytes are to come for the create to wait for. One that failed keeps its
+    /// backoff, and a parked one its park. Returns whether a row was touched.
+    pub fn create_due_now(&self, uid: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let lid = node_lid(&conn, uid)?;
+        let n = conn.execute(
+            &format!(
+                "UPDATE pending_op SET next_attempt_at = 0
+                 WHERE {} AND kind = ?2 AND attempts = 0 AND next_attempt_at < ?4",
+                on_node(3)
+            ),
+            params![uid, OP_CREATE, lid, PARK_UNTIL],
         )?;
         Ok(n > 0)
     }
@@ -1236,6 +1587,12 @@ impl Db {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let blobs = drop_doomed_ops(&tx, uid)?;
+        // The row of a node that was only here goes with its create. It went a
+        // moment later, and a kill in between left a file in its folder that
+        // no op would ever send, without its bytes (`docs/BUGS.md` B407).
+        if local_lid(uid).is_some() {
+            super::nodes::tombstone_subtree_tx(&tx, uid)?;
+        }
         tx.commit()?;
         Ok(blobs)
     }
@@ -1907,20 +2264,7 @@ impl Db {
     /// One row per node, overwritten as the node advances. See
     /// [`own_sealed_rev`](Self::own_sealed_rev) for what reads it.
     pub fn set_own_sealed_rev(&self, uid: &str, revision_id: &str, now_ms: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO own_sealed_rev (uid, revision_id, sealed_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(uid) DO UPDATE SET
-               revision_id = excluded.revision_id,
-               sealed_at   = excluded.sealed_at",
-            params![uid, revision_id, now_ms],
-        )?;
-        conn.execute(
-            "DELETE FROM own_sealed_rev WHERE sealed_at < ?1",
-            params![now_ms - OWN_SEALED_TTL_MS],
-        )?;
-        Ok(())
+        set_own_sealed_rev_in(&self.conn.lock(), uid, revision_id, now_ms)
     }
 
     /// The last revision of `uid` this daemon sealed itself, if it is still
@@ -1949,6 +2293,50 @@ impl Db {
         conn.execute("DELETE FROM own_sealed_rev WHERE uid = ?1", params![uid])?;
         Ok(())
     }
+
+    /// Note that bytes with SHA-1 `sha1` are about to be uploaded to `uid`.
+    ///
+    /// Drive may make a revision of them that this daemon never hears of: the
+    /// answer is lost, or the daemon is killed. Several are kept, because an
+    /// upload that did not land must not hide one that did, and only the newest
+    /// [`SENT_UPLOADS_KEPT`], because a file written over and over on a link that
+    /// keeps losing answers would add to them without end.
+    pub fn note_sent_upload(&self, uid: &str, sha1: &str, now_ms: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO sent_upload (uid, sha1, sent_at) VALUES (?1, lower(?2), ?3)
+             ON CONFLICT(uid, sha1) DO UPDATE SET sent_at = excluded.sent_at",
+            params![uid, sha1, now_ms],
+        )?;
+        conn.execute(
+            "DELETE FROM sent_upload WHERE sent_at < ?1
+                OR (uid = ?2 AND rowid NOT IN (
+                      SELECT rowid FROM sent_upload WHERE uid = ?2
+                       ORDER BY sent_at DESC, rowid DESC LIMIT ?3))",
+            params![now_ms - OWN_SEALED_TTL_MS, uid, SENT_UPLOADS_KEPT],
+        )?;
+        Ok(())
+    }
+
+    /// Whether bytes with SHA-1 `sha1` were uploaded to `uid` from here within
+    /// [`OWN_SEALED_TTL_MS`], and no revision of it was recorded since
+    /// ([`note_sent_upload`](Self::note_sent_upload)).
+    pub fn sent_upload(&self, uid: &str, sha1: &str, now_ms: i64) -> Result<bool> {
+        let conn = self.read()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sent_upload
+              WHERE uid = ?1 AND sha1 = lower(?2) AND sent_at >= ?3)",
+            params![uid, sha1, now_ms - OWN_SEALED_TTL_MS],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Forget what was uploaded to `uid`: its revision is known, or it is gone.
+    pub fn clear_sent_uploads(&self, uid: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM sent_upload WHERE uid = ?1", params![uid])?;
+        Ok(())
+    }
 }
 
 /// How long a revision this daemon sealed stays recognisable as its own.
@@ -1958,3 +2346,6 @@ impl Db {
 /// that pauses and continues, an editor that reopens its handle — and short
 /// enough that the table tracks recent work rather than accumulating history.
 pub const OWN_SEALED_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// How many uploads [`Db::note_sent_upload`] keeps per file.
+pub const SENT_UPLOADS_KEPT: i64 = 8;

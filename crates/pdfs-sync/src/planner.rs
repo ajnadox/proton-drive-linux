@@ -493,7 +493,8 @@ pub fn remote_subtree_changed(
 ///
 /// A row without a revision id, while Drive reports one, cannot vouch for the
 /// revision, so the size is read for real. Such a row comes from before
-/// schema 44, or from an upload Drive did not list yet when it was read back.
+/// schema 44, or from an upload before B354 that Drive did not list yet when it
+/// was read back.
 /// Another computer's revision in the same second as that upload kept the
 /// modification time, and only the size could show it (B254). The pass then
 /// records the id on the row, so this costs one read per row.
@@ -694,6 +695,7 @@ mod file_plan_tests {
             size,
             revision: None,
             sha1: None,
+            document: false,
         }
     }
 
@@ -1224,6 +1226,7 @@ mod delete_window_tests {
             size: 1,
             revision: None,
             sha1: None,
+            document: false,
         };
         let row = |rel: &str| StoredSyncEntry {
             rel_path: rel.into(),

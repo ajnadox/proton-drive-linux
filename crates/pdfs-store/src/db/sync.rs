@@ -85,6 +85,8 @@ pub struct SavedWalkItem {
     pub size: i64,
     pub revision: Option<String>,
     pub sha1: Option<String>,
+    /// A Proton Docs document or sheet, which takes no revision of file bytes.
+    pub document: bool,
 }
 
 pub struct StoredSyncFolder {
@@ -454,7 +456,7 @@ impl Db {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt = conn.prepare(
-            "SELECT rel_path, uid, is_dir, mtime, size, revision, sha1
+            "SELECT rel_path, uid, is_dir, mtime, size, revision, sha1, document
              FROM sync_walk_item WHERE folder_id = ?1",
         )?;
         let items = stmt
@@ -467,6 +469,7 @@ impl Db {
                     size: row.get(4)?,
                     revision: row.get(5)?,
                     sha1: row.get(6)?,
+                    document: row.get::<_, i64>(7)? != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -542,8 +545,8 @@ impl Db {
         {
             let mut item = tx.prepare(
                 "INSERT OR REPLACE INTO sync_walk_item
-                   (folder_id, rel_path, uid, is_dir, mtime, size, revision, sha1)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                   (folder_id, rel_path, uid, is_dir, mtime, size, revision, sha1, document)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             let mut sub = tx.prepare(
                 "INSERT OR IGNORE INTO sync_walk_dir (folder_id, rel_path, uid)
@@ -551,7 +554,8 @@ impl Db {
             )?;
             for i in items {
                 item.execute(params![
-                    folder_id, i.rel_path, i.uid, i.is_dir, i.mtime, i.size, i.revision, i.sha1
+                    folder_id, i.rel_path, i.uid, i.is_dir, i.mtime, i.size, i.revision, i.sha1,
+                    i.document
                 ])?;
                 if let (true, Some(uid)) = (i.is_dir, &i.uid) {
                     sub.execute(params![folder_id, i.rel_path, uid])?;
@@ -707,13 +711,16 @@ impl Db {
         Ok(())
     }
 
-    /// Mark folders a killed daemon left in `syncing` as `error`, keeping
-    /// their last sync time. Nothing else moves a folder out of `syncing`
-    /// until its next pass ends, and that can be hours away (B294).
+    /// Mark folders a stopped daemon left in `syncing` as `interrupted`,
+    /// keeping their last sync time. Nothing else moves a folder out of
+    /// `syncing` until its next pass ends, and that can be hours away (B294).
+    /// Not `error`: nothing failed, and the next pass picks up where this one
+    /// stopped (B336). Not `idle` either, which would let a switch to
+    /// on-demand evict a copy the pass had not finished sending.
     pub fn sync_folders_reset_syncing(&self) -> Result<usize> {
         let conn = self.conn.lock();
         Ok(conn.execute(
-            "UPDATE sync_folder SET state = 'error' WHERE state = 'syncing'",
+            "UPDATE sync_folder SET state = 'interrupted' WHERE state = 'syncing'",
             [],
         )?)
     }
