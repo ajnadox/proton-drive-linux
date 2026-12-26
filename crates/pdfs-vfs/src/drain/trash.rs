@@ -93,16 +93,26 @@ impl<H: DrainHost> Drain<'_, H> {
             Err(e) => return Err(e.into()),
         }
         self.retire_trash_op(op, &uid)?;
+        self.let_go_of_trashed(&uid);
+        self.invalidate_trash();
+        self.host
+            .log_activity(ActivityKind::Trash, &name, "trashed", true);
+        info!(%uid, name, "pending trash landed");
+        Ok(())
+    }
+
+    /// Forget what is kept here for a node whose trash is done.
+    pub fn let_go_of_trashed(&self, uid: &NodeUid) {
         // A file trashed while open kept the bytes its handle reads, and a
         // final close while the trash was queued left them to this
         // (`docs/BUGS.md` B186).
-        if !self.is_open_anywhere(&uid) {
-            if let Some(blob) = self.pending_blob(&uid) {
-                self.release_pending(&uid, &blob);
+        if !self.is_open_anywhere(uid) {
+            if let Some(blob) = self.pending_blob(uid) {
+                self.release_pending(uid, &blob);
                 self.cache.discard_staged(&blob);
             }
-            self.cache.evict(&uid);
-            self.reads.evict(&uid);
+            self.cache.evict(uid);
+            self.reads.evict(uid);
         }
         if let Err(e) = self.db.clear_own_sealed_rev(&uid.to_string()) {
             debug!(%uid, error = %e, "clearing the sealed-revision record failed");
@@ -110,12 +120,7 @@ impl<H: DrainHost> Drain<'_, H> {
         if let Err(e) = self.db.clear_sent_uploads(&uid.to_string()) {
             debug!(%uid, error = %e, "clearing the notes of sent uploads failed");
         }
-        self.state.placeholders.lock().remove(&uid);
-        self.invalidate_trash();
-        self.host
-            .log_activity(ActivityKind::Trash, &name, "trashed", true);
-        info!(%uid, name, "pending trash landed");
-        Ok(())
+        self.state.placeholders.lock().remove(uid);
     }
 
     /// Take a node a withdrawn create made on Drive out of every listing.
@@ -273,6 +278,13 @@ impl<H: DrainHost> Drain<'_, H> {
         parent: &NodeUid,
         name: &str,
     ) -> DrainResult<Option<NodeUid>> {
+        // Which of the two made a node there shows once the other create is
+        // answered. Taken for the other's at once, the withdrawn create passed
+        // for one that never landed: its node stayed on Drive, and the new
+        // file became a conflict copy (`docs/BUGS.md` B421).
+        if self.another_create_sent_as(op, parent, name) {
+            return Err(super::held_by_queued_change(name));
+        }
         let uids = match self
             .host
             .block_on_bounded(self.drive.enumerate_folder_children_node_uids(parent))
@@ -295,13 +307,15 @@ impl<H: DrainHost> Drain<'_, H> {
         else {
             return Ok(None);
         };
-        if self.tree().known_as_other(&twin.uid) {
-            return Ok(None);
-        }
         // Nor is a node another create on the wire was sent to make: a new
         // file under the name, not in the tree until its answer comes. It was
         // taken for the withdrawn create's and trashed (`docs/BUGS.md` B331).
+        // Asked before the tree, which has the new file once its create no
+        // longer counts as on the wire.
         if self.another_create_sent_as(op, parent, name) {
+            return Err(super::held_by_queued_change(name));
+        }
+        if self.tree().known_as_other(&twin.uid) {
             return Ok(None);
         }
         let queued = twin.uid.to_string();
@@ -337,7 +351,9 @@ impl<H: DrainHost> Drain<'_, H> {
             _ => None,
         };
         let sent = self.create_sent_digests(op.id, current);
-        Ok(adoptable(is_dir, &twin, self.first_sent(op), &sent).then_some(twin.uid))
+        let ours =
+            adoptable(is_dir, &twin, self.first_sent(op), &sent) && self.claim_twin(op, &twin.uid);
+        Ok(ours.then_some(twin.uid))
     }
 
     /// Trash the node a create made after the file was deleted, or replaced by
