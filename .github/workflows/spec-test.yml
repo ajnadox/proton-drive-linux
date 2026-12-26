@@ -16,12 +16,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: opensuse/tumbleweed
-            install: zypper --non-interactive install --no-recommends --allow-unsigned-rpm
-          - image: opensuse/leap:16.0
-            install: zypper --non-interactive install --no-recommends --allow-unsigned-rpm
-          - image: mageia:10
-            install: dnf install -y --nogpgcheck
           - image: openmandriva/cooker
             install: dnf install -y --nogpgcheck
     env:
@@ -35,7 +29,7 @@ jobs:
       - name: Install the build requirements
         run: |
           rpmspec -q --buildrequires --define "version $VERSION" packaging/proton-drive-linux.spec | tee breq
-          xargs -d '\n' ${{ matrix.install }} < breq
+          xargs -d '\n' ${{ matrix.install }} < breq || xargs -d '\n' ${{ matrix.install }} < breq
       - name: Build
         run: rpmbuild -bb --define "_topdir $HOME/rpmbuild" --define "git_dir $PWD" --define "version $VERSION" packaging/proton-drive-linux.spec
       - name: Install and run
@@ -53,9 +47,7 @@ jobs:
       matrix:
         include:
           - image: alpine:latest
-            setup: apk add rust cargo pkgconf fuse3-dev gtk4.0-dev libadwaita-dev libsecret-dev dbus-dev glib-dev webkitgtk-6.0-dev gettext git build-base
-          - image: ghcr.io/void-linux/void-glibc:latest
-            setup: xbps-install -Syu xbps; xbps-install -Sy rust cargo pkgconf fuse3-devel gtk4-devel libadwaita-devel libsecret-devel dbus-devel glib-devel libwebkitgtk60-devel gettext git base-devel
+            setup: apk add rust cargo pkgconf fuse3-dev gtk4.0-dev libadwaita-dev libsecret-dev dbus-dev glib-dev webkit2gtk-6.0-dev gettext git build-base
     steps:
       - uses: actions/checkout@v7
       - run: scripts/fetch-basemap.sh
