@@ -31,6 +31,31 @@ build-options:
   build-args:
     - --share=network
 modules:
+  # exiftool reads the metadata of photos. The runtime has no Perl.
+  - name: perl
+    buildsystem: simple
+    build-commands:
+      - ./Configure -des -Dprefix=/app -Duseshrplib -Dusethreads -Dman1dir=none -Dman3dir=none
+      - make -j$FLATPAK_BUILDER_N_JOBS
+      - make install.perl
+      - find /app/lib/perl5 -name '*.so' -exec chmod u+w {} +
+    cleanup:
+      - '*.a'
+      - '*.h'
+      - '*.pod'
+    sources:
+      - type: archive
+        url: https://cpan.metacpan.org/authors/id/L/LE/LEONT/perl-5.44.0.tar.gz
+        sha256: 3b855066b92491cb40e86affb1ca57d1a388aa43e51b91c7806a32c2f65f96c3
+  - name: exiftool
+    buildsystem: simple
+    build-commands:
+      - perl Makefile.PL INSTALLMAN1DIR=none INSTALLMAN3DIR=none
+      - make install
+    sources:
+      - type: archive
+        url: https://cpan.metacpan.org/authors/id/E/EX/EXIFTOOL/Image-ExifTool-13.68.tar.gz
+        sha256: 5924f8d1c12f1ac2327eaa0fc59516506d3ae14fdaf5e691b025a0946c2453ef
   - name: proton-drive-linux
     buildsystem: simple
     build-commands:
