@@ -68,17 +68,15 @@ original wording.
 
 | Entry | Title | What is left |
 |---|---|---|
-| [B307](#b307--a-write-in-the-echoes-simulation-can-wait-20-s-for-a-drive-call-that-never-answers) | A write in the echoes simulation can wait 20 s for a Drive call that never answers | Cause not found; seen once in CI |
-| [B91](#b91--the-daemon-hung-overnight-and-nothing-could-say-what-it-was-waiting-on) | The daemon hung overnight, and nothing could say what it was waiting on | The cause is not diagnosed; the daemon now reports where it is stuck and is restarted |
+| [B307](#b307--a-write-in-the-echoes-simulation-can-wait-20-s-for-a-drive-call-that-never-answers) | A write in the echoes simulation can wait 20 s for a Drive call that never answers | Cause not found; seen once in CI. Needs the logs of a failing run |
+| [B91](#b91--the-daemon-hung-overnight-and-nothing-could-say-what-it-was-waiting-on) | The daemon hung overnight, and nothing could say what it was waiting on | The cause is not diagnosed; the daemon now reports where it is stuck and is restarted. Needs a new occurrence |
 
 ### Partly fixed
 
 | Entry | Title | What is left |
 |---|---|---|
-| [B270](#b270--one-file-left-in-a-mirror-folder-clears-the-wipe-guard-for-all-the-others) | One file left in a mirror folder clears the wipe guard for all the others | A loss under nine in ten still goes through; no choice offered in the app |
-| [B259](#b259--the-sync-engine-can-die-or-hang-and-nothing-shows-it-until-a-restart) | The sync engine can die or hang, and nothing shows it until a restart | No pass deadline; the trigger in #53 is not known |
-| [B64](#b64--stable-publishing-lacks-data-safety-and-recovery-gates-crit-12) | Stable publishing lacks data-safety and recovery gates (CRIT-12) | Recovery approval before a release |
-| [B8](#b8--no-way-to-complete-a-captcha-so-a-gated-sign-in-is-unrecoverable) | No way to complete a CAPTCHA, so a gated sign-in is unrecoverable | Not tested against a real verification request |
+| [B270](#b270--one-file-left-in-a-mirror-folder-clears-the-wipe-guard-for-all-the-others) | One file left in a mirror folder clears the wipe guard for all the others | A loss under nine in ten still goes through; no choice offered in the app. Needs a decision on #395 |
+| [B64](#b64--stable-publishing-lacks-data-safety-and-recovery-gates-crit-12) | Stable publishing lacks data-safety and recovery gates (CRIT-12) | Recovery approval before a release. Needs the maintainer's decision |
 
 ### Fixed, not verified live
 
@@ -419,6 +417,8 @@ a live account since.
 
 | Entry | Title |
 |---|---|
+| [B8](#b8--no-way-to-complete-a-captcha-so-a-gated-sign-in-is-unrecoverable) | No way to complete a CAPTCHA, so a gated sign-in is unrecoverable |
+| [B259](#b259--the-sync-engine-can-die-or-hang-and-nothing-shows-it-until-a-restart) | The sync engine can die or hang, and nothing shows it until a restart |
 | [B395](#b395--an-on-demand-folder-stays-dead-after-the-daemon-was-killed) | An on-demand folder stays dead after the daemon was killed |
 | [B379](#b379--a-lookup-compares-the-name-with-every-file-of-the-folder) | A lookup compares the name with every file of the folder |
 | [B376](#b376--read-ahead-never-grows-past-two-blocks) | Read-ahead never grows past two blocks |
@@ -3504,6 +3504,12 @@ of a failing run, which the simulation keeps.
 **Tried again (2026-12-25).** Seed 4 passed 364 of 364 times on `419f7f52` plus the B57 fix, eight runs at a
 time for eight minutes. Not reproduced, so the cause is still not known.
 
+**Tried again (2026-12-26).** Seed 4 passed more than 130 times on `fc0a6c28` plus the B422 fix, on a machine kept
+busy with other work. As many runs over a smaller number of new seeds passed too. Not reproduced.
+
+**What is needed.** The files of a run that fails this way: its steps, Drive's journal and `daemon.log`. CI
+uploads them as `simulation-diagnostics` when the job fails. Save them before they expire.
+
 ---
 
 ### B306 — A change made as its node's create lands is refused with "Permission denied"
@@ -4750,6 +4756,10 @@ of it.
 through. The app does not offer the choice yet: confirm the deletions on the other side, or sync
 from scratch.
 
+**What is needed (2026-12-26).** A decision, not more investigation. A lower limit without a way to confirm a
+deletion would stop a large cleanup that was meant. #395 proposes both, and asks whether the lower limit
+should be a change of its own.
+
 **Test:** `one_survivor_of_a_large_folder_does_not_clear_the_wipe_guards`,
 `a_small_folder_trips_the_wipe_guards_only_when_everything_is_gone` in
 `crates/pdfs-fuse/src/sync/planner.rs`.
@@ -5072,7 +5082,7 @@ before its pass. A pause that lands between passes now stops the rest of the bur
 
 ### B259 — The sync engine can die or hang, and nothing shows it until a restart
 
-**Status:** Partly fixed. A hung pass is reported but not ended.
+**Status:** Fixed. The reporter of #53 wrote on 2026-11-29 that syncing works with 4.0.0. A hung pass is reported, not ended, on purpose.
 **Found:** 2026-10-31, issue #53: a newly added folder did not sync until the reporter restarted
 the app. All FUSE workers were idle, nothing was queued, and the warning-level journal was
 empty (B258).
@@ -5110,7 +5120,10 @@ is why it helps.
 - A panic outside a pass starts the engine again on the same channel (`keep_running`), after 5 s
   and then twice as long each time, up to 10 minutes. Nothing sent to it meanwhile is lost, and the
   folders are watched and walked in full again.
-- Not done: a deadline for a pass. Each request in a pass is bounded, and a pass over a large folder
+- The trigger in #53 was most likely size. A pass over a very large mirror folder took so long that the others
+  waited behind it, and a restart threw its work away (B294). Since 4.0.0 the listing of
+  Drive picks up where it stopped, and most passes list only what changed.
+- Not done, on purpose: a deadline for a pass. Each request in a pass is bounded, and a pass over a large folder
   can rightly take hours.
 
 **Test:** `a_panicking_pass_is_contained_and_counted`, `the_running_pass_is_reported`,
@@ -9719,6 +9732,15 @@ have no op-level deadline of their own — each individual HTTP call is bounded 
 API / 300 s storage timeouts, but a sequence of them is not. The next occurrence should be a
 one-line answer from `pdfs diagnostics` or from the stall WARN.
 
+**What is needed (2026-12-26).** A new occurrence. No issue has reported one since, and there is no
+reproduction, so only new evidence helps. If the mount stops answering, before any restart:
+
+1. `timeout 10 pdfs diagnostics > hang.txt`. It shows which part is stuck.
+2. `journalctl --user -u proton-drive.service --since "1 hour ago" > journal.txt`
+3. Post both in an issue, with `pdfs --version`.
+
+systemd restarts a daemon that stops answering. The journal from before the restart is then what to post.
+
 ---
 
 ### B90 — The local-file indexer walks into foreign FUSE mounts, and a dead one makes the daemon unkillable
@@ -11312,6 +11334,13 @@ still marked unverified can ship as stable.
 **Required fix/test:** Publish immutable RC artifacts only after all workspace
 checks, full managed mode matrix, migration/power-loss recovery, clean install/
 upgrade tests, and explicit sign-off for every critical/high integrity issue.
+
+**What is needed (2026-12-26).** A decision by the maintainer, not code that someone else can write first. The
+release workflow runs the checks, the offline acceptance suite and an upgrade through apt before it publishes,
+and `Before a release` in [TESTING.md](TESTING.md#before-a-release) lists the runs on test accounts. Nothing
+makes a tag wait for those. A GitHub environment with a required reviewer would, set in the repository's settings
+and named in the `publish` job. The one there is, `rpm signing`, has no reviewer. If a release should not wait,
+this can be closed as accepted.
 
 ---
 
@@ -13289,7 +13318,7 @@ the file, and `xdg_open` ran.
 
 ### B8 — No way to complete a CAPTCHA, so a gated sign-in is unrecoverable
 
-**Status:** Implemented, partially verified — the bridge is proven, a real gate is not
+**Status:** Fixed. A real CAPTCHA was solved through the browser on 2026-10-08 (#29)
 **Found:** 2026-07-19, user hit `proton api error Unknown (http 422): For
 security reasons, please complete CAPTCHA` and had no way to answer it.
 **Where:** SDK `api.rs`/`http.rs`/`session.rs`, `pdfs-core/src/auth.rs`,
@@ -13332,6 +13361,10 @@ the page solved, that is the first thing to check — `extract_token` in
 **Note:** the SDK half shipped as proton-sdk / proton-drive-rs **0.1.11**. The
 workspace requirement was widened to `"0.1"` at the same time, so later 0.1.x
 releases are picked up by `cargo update` without an edit here.
+
+**A real one (2026-10-08).** In #29 Proton asked for a CAPTCHA at sign-in. The page could not open in the app on
+that system, so it was solved in the browser (`auth::browser_verified`), and the sign-in went through. The page
+in the app's own window has not been confirmed the same way.
 
 ---
 
