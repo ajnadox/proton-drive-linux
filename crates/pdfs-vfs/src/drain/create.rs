@@ -129,6 +129,12 @@ impl<H: DrainHost> Drain<'_, H> {
             {
                 return Err(held_by_queued_change(name));
             }
+            // Before it counts as on the wire: the trash this waits for looks
+            // for the withdrawn create's node, and leaves one alone that a
+            // create on the wire may be making (docs/BUGS.md B421).
+            if self.db.has_withdrawn_create(parent_str, name)? {
+                return Err(held_by_queued_change(name));
+            }
             self.state
                 .creating
                 .lock()
@@ -151,9 +157,6 @@ impl<H: DrainHost> Drain<'_, H> {
         }
         let parent = parse_uid(parent_str).ok_or("create op has an unparseable parent")?;
         let wanted = op.name.clone().ok_or("create op has no name")?;
-        if earlier.is_none() && self.db.has_withdrawn_create(parent_str, &wanted)? {
-            return Err(held_by_queued_change(&wanted));
-        }
 
         // Someone else may have taken the name while this sat in the queue —
         // reachable only because the op waited, which is the whole point of the
@@ -473,10 +476,9 @@ impl<H: DrainHost> Drain<'_, H> {
             .as_deref()
             .is_some_and(|sha| holds_bytes(&twin, sha));
         let sent = self.create_sent_digests(op.id, current);
-        Ok(
-            adoptable(op.kind == OP_MKDIR, &twin, self.first_sent(op), &sent)
-                .then_some((twin.uid, holds_blob)),
-        )
+        let ours = adoptable(op.kind == OP_MKDIR, &twin, self.first_sent(op), &sent)
+            && self.claim_twin(op, &twin.uid);
+        Ok(ours.then_some((twin.uid, holds_blob)))
     }
 
     /// Make one queued `create`/`mkdir` real under a given name, and hand back
