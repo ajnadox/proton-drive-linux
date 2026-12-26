@@ -816,8 +816,13 @@ fn exiftool_query(
 /// `size` bytes, asked before the file is on disk: an image small enough to
 /// decode, or a video while ffmpeg is installed.
 pub(crate) fn can_make_thumbnail(name: &str, size: u64) -> bool {
+    can_make_thumbnail_with(name, size, ffmpeg_available)
+}
+
+/// [`can_make_thumbnail`], with `video_tool` saying whether ffmpeg is there.
+fn can_make_thumbnail_with(name: &str, size: u64, video_tool: impl FnOnce() -> bool) -> bool {
     if is_video_name(name) {
-        return ffmpeg_available();
+        return video_tool();
     }
     is_thumbnail_image_name(name) && size <= UPLOAD_IMAGE_MAX_BYTES
 }
@@ -1455,10 +1460,10 @@ mod thumb_tests {
     };
     use super::{
         RawTempFile, ScaleAttempt, THUMB_EDGE, UPLOAD_IMAGE_MAX_BYTES, UPLOAD_THUMB_MAX_BYTES,
-        VIDEO_HEAD_BYTES, VIDEO_WHOLE_MAX_BYTES, VideoSample, can_make_thumbnail, exiftool_binary,
-        ffmpeg_available, is_video_name, probe_ffmpeg, ratio_of, sample_video, scale_thumbnail,
-        scale_thumbnail_with_exiftool, similar_hashes, thumbnail_build_may_start, upload_thumb,
-        upload_thumbnails_with, video_sample_thumbnail,
+        VIDEO_HEAD_BYTES, VIDEO_WHOLE_MAX_BYTES, VideoSample, can_make_thumbnail,
+        can_make_thumbnail_with, exiftool_binary, is_video_name, probe_ffmpeg, ratio_of,
+        sample_video, scale_thumbnail, scale_thumbnail_with_exiftool, similar_hashes,
+        thumbnail_build_may_start, upload_thumb, upload_thumbnails_with, video_sample_thumbnail,
     };
     use crate::drive::RevisionRead;
     use pdfs_core::control::{ThumbnailBuildStatus, is_thumbnail_image_name};
@@ -1549,7 +1554,13 @@ mod thumb_tests {
         assert!(can_make_thumbnail("Screenshot.png", 4 << 20));
         assert!(!can_make_thumbnail("IMG_1.jpg", UPLOAD_IMAGE_MAX_BYTES + 1));
         assert!(!can_make_thumbnail("notes.txt", 10));
-        assert_eq!(can_make_thumbnail("clip.mp4", 1 << 30), ffmpeg_available());
+        // Not the ffmpeg of this machine: a slow one has no answer at first.
+        for found in [true, false] {
+            assert_eq!(
+                can_make_thumbnail_with("clip.mp4", 1 << 30, || found),
+                found
+            );
+        }
     }
 
     #[test]

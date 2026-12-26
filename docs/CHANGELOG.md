@@ -81,6 +81,9 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Changed
 
+- **Downloads take less processor time.** Decrypting costs about a third of the time it did, and no longer
+  needs seven times the size of a block in memory (proton-sdk 0.19.2).
+- **Listing a folder with many files** opens their details on all processor cores (proton-sdk 0.19.2).
 - **Deleting a large folder in the mount** reaches Drive much sooner. Files whose deletion is still waiting when the
   folder itself is deleted go to the trash with it, in one request, and come back with it when it is restored.
 - **Deleting from a large folder just opened** is several times faster, and so is a listing of it with sizes. Each

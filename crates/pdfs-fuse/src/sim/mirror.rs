@@ -313,23 +313,10 @@ impl Run {
 
     fn start(&mut self) -> Result<(), String> {
         self.note("the daemon starts".into());
-        let mut last = None;
-        let up = wait_until(Duration::from_secs(20), || {
-            match Daemon::start(&self.dir, self.client.clone()) {
-                Ok(daemon) => {
-                    self.daemon = Some(daemon);
-                    true
-                }
-                Err(error) => {
-                    last = Some(error);
-                    false
-                }
-            }
-        });
-        match up {
-            true => Ok(()),
-            false => Err(format!("the daemon does not start: {last:?}")),
-        }
+        let daemon = Daemon::start_retrying(&self.dir, &self.client)
+            .map_err(|error| format!("the daemon does not start: {error}"))?;
+        self.daemon = Some(daemon);
+        Ok(())
     }
 
     fn stop(&mut self) {
