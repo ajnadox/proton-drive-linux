@@ -1,0 +1,28 @@
+activity detail id kind ok target time
+album_photos album_uid capture_time kind media_type name ratio resolved seq thumb_state uid
+albums cover_uid last_activity name photo_count seq shared uid
+cache_entries cache_key is_pinned kind last_accessed size_bytes
+device created name root_uid share_id uid
+local_files id is_dir mtime name path scan_gen size
+local_fts name path
+mount access id kind local_path mode root_share_id root_uid share_root_uid sync_folder_id
+nodes is_dir lid listed mtime name node_json parent_lid parent_uid path revision_hash size trashed uid
+nodes_fts name path
+own_sealed_rev revision_id sealed_at uid
+pending_op access_deferred_since attempts blob_path claimed_at created_at id issue kind last_error lid meta_json name next_attempt_at parent_lid parent_uid sent_sha1 sent_to uid
+photo_file_locations attempts content_hash latitude longitude retry_at uid
+photo_tombstones uid
+photos capture_time content_hash favorite group_key kind latitude longitude main_uid media_type name place_id ratio resolved_at seq similar_hash thumb_state uid
+pins path recursive uid
+sent_upload sent_at sha1 uid
+share_access access root_uid
+sync_delete_window deleted folder_id reference started_at
+sync_entry folder_id local_mtime local_mtime_ns local_size rel_path remote_hash remote_rev remote_revision_id remote_uid
+sync_folder id kind last_sync local_path mode pending_mode remote_share_id remote_uid state
+sync_intent attempts folder_id id issued_at kind last_error rel_path sent_sha1s state
+sync_remote_dirty dir folder_id seq
+sync_state key value
+sync_walk complete folder_id root_uid seq started
+sync_walk_dir folder_id listed rel_path short uid
+sync_walk_item document folder_id is_dir mtime rel_path revision sha1 size uid
+trash is_dir mtime name parent_uid size trashed_at uid

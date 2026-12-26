@@ -24,6 +24,8 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Fixed
 
+- **A damaged database is refused at start** when a table or column is missing, with an error that says which.
+  It used to open and fail later (B56).
 - **The client builds on musl**, which Alpine Linux uses.
 - **Video thumbnails** no longer download a video twice when the app asks again just as one is made (B413), and
   no longer stay off until a restart when ffmpeg was slow to start (B414).
