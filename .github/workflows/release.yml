@@ -160,6 +160,7 @@ jobs:
         run: |
           if [ -n "$GPG_PRIVATE_KEY" ] && [ -n "$GPG_KEY_NAME" ]; then
             echo "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --import
+            packaging/apt/check-key.sh "$GPG_KEY_NAME"
             gpg --export "$GPG_KEY_NAME" > "$RUNNER_TEMP/proton-drive-linux.gpg"
             echo "APT_KEYRING=$RUNNER_TEMP/proton-drive-linux.gpg" >> "$GITHUB_ENV"
           else
