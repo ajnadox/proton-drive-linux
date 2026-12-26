@@ -14,7 +14,9 @@ finish-args:
   - --share=ipc
   - --socket=wayland
   - --socket=fallback-x11
-  - --device=dri
+  # /dev/fuse, which Flatpak has no narrower name for, and the graphics card.
+  # Without the device, fuser stops before it asks fusermount3.
+  - --device=all
   # The mount point, and the folders to sync, which can be anywhere in it.
   - --filesystem=home
   # The entries that start the service and the tray on login.
