@@ -15,7 +15,7 @@
 //! revision does not take it, and the keeper replaces it once the new one is
 //! downloaded.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use proton_drive_rs::NodeKind;
@@ -76,9 +76,9 @@ pub(crate) trait KeeperHost: Send + Sync {
     /// Where `uid` is in the tree: its inode, its parent's, and whether it is
     /// a folder.
     fn locate(&self, uid: &NodeUid) -> Option<(u64, u64, bool)>;
-    /// The folder `uid` is in on Drive. `None` for a node that is gone, in the
-    /// trash, or at the top.
-    fn remote_parent(&self, uid: &NodeUid) -> CoreResult<Option<NodeUid>>;
+    /// The folder each of `uids` is in on Drive. Without a node that is gone,
+    /// in the trash, or at the top.
+    fn remote_parents(&self, uids: &[NodeUid]) -> CoreResult<HashMap<NodeUid, NodeUid>>;
     /// Every file under the folder at `ino`, listing what is not listed yet.
     fn pin_subtree_files(&self, ino: u64) -> CoreResult<Vec<u64>>;
     /// List the folder at `ino` again if its listing was dropped.
@@ -98,13 +98,16 @@ impl KeeperHost for Core {
         })
     }
 
-    fn remote_parent(&self, uid: &NodeUid) -> CoreResult<Option<NodeUid>> {
+    fn remote_parents(&self, uids: &[NodeUid]) -> CoreResult<HashMap<NodeUid, NodeUid>> {
         let nodes = self
             .rt
-            .block_on(self.drive.enumerate_nodes(std::slice::from_ref(uid)))
-            .map_err(|e| CoreError::from_api(&e, "find a kept file's folder"))?;
-        let node = nodes.into_iter().next().filter(|node| !node.trashed);
-        Ok(node.and_then(|node| node.parent_uid))
+            .block_on(self.drive.enumerate_nodes(uids))
+            .map_err(|e| CoreError::from_api(&e, "find the folders of kept files"))?;
+        Ok(nodes
+            .into_iter()
+            .filter(|node| !node.trashed)
+            .filter_map(|node| Some((node.uid, node.parent_uid?)))
+            .collect())
     }
 
     fn pin_subtree_files(&self, ino: u64) -> CoreResult<Vec<u64>> {
@@ -176,8 +179,9 @@ impl PinKeeper {
     /// Where the pinned node `uid` is in the tree. The tree holds only what was
     /// listed, so on a computer that took its pins from another one's backup
     /// the folders down to the node are listed first. `None` for a node that
-    /// is gone, or in no folder mounted here.
-    fn find(&self, uid: &NodeUid) -> CoreResult<Option<(u64, u64, bool)>> {
+    /// is gone, or in no folder mounted here. `parents` is what
+    /// [`parents_of`] found; a node it does not have is asked for.
+    fn find(&self, uid: &NodeUid, parents: &Parents) -> CoreResult<Option<(u64, u64, bool)>> {
         let mut below = Vec::new();
         let mut at = uid.clone();
         let mut found = loop {
@@ -187,7 +191,14 @@ impl PinKeeper {
             if is_local_uid(&at) || below.len() >= MAX_DEPTH || self.shutdown.is_stopping() {
                 return Ok(None);
             }
-            let Some(parent) = self.host.remote_parent(&at)? else {
+            let parent = match parents.get(&at) {
+                Some(parent) => parent.clone(),
+                None => self
+                    .host
+                    .remote_parents(std::slice::from_ref(&at))?
+                    .remove(&at),
+            };
+            let Some(parent) = parent else {
                 return Ok(None);
             };
             below.push(std::mem::replace(&mut at, parent));
@@ -218,6 +229,8 @@ impl PinKeeper {
         } else {
             work.nodes.iter().cloned().collect()
         };
+        let pinned = roots.iter().filter(|uid| self.cache.is_pinned(uid));
+        let parents = parents_of(&*self.host, &self.shutdown, pinned.cloned().collect());
         let mut seen: HashSet<u64> = HashSet::new();
         let mut files: Vec<u64> = Vec::new();
         for uid in roots {
@@ -227,7 +240,7 @@ impl PinKeeper {
             if !self.cache.is_pinned(&uid) {
                 continue;
             }
-            let (ino, parent, is_folder) = match self.find(&uid) {
+            let (ino, parent, is_folder) = match self.find(&uid, &parents) {
                 Ok(Some(found)) => found,
                 Ok(None) => {
                     debug!(%uid, "pin keeper: pinned node is gone or in no mounted folder");
@@ -306,6 +319,44 @@ impl PinKeeper {
         );
         failed
     }
+}
+
+/// The folder a node is in on Drive, or `None` for one that is gone, in the
+/// trash, or at the top.
+type Parents = HashMap<NodeUid, Option<NodeUid>>;
+
+/// The folders on Drive above those of `uids` that are not in the tree, up to
+/// the first one that is.
+///
+/// Asked for a level at a time. A pin stays when its on-demand folder is
+/// removed or becomes a mirror, so there can be hundreds in no folder mounted
+/// here, and asked for one by one each cost a request per folder above it, at
+/// every full check. What cannot be read is left out.
+fn parents_of(host: &dyn KeeperHost, shutdown: &Shutdown, uids: HashSet<NodeUid>) -> Parents {
+    let mut parents = Parents::new();
+    let mut level = uids;
+    for _ in 0..MAX_DEPTH {
+        level.retain(|uid| {
+            !is_local_uid(uid) && !parents.contains_key(uid) && host.locate(uid).is_none()
+        });
+        if level.is_empty() || shutdown.is_stopping() {
+            break;
+        }
+        let asked: Vec<NodeUid> = level.drain().collect();
+        let mut found = match host.remote_parents(&asked) {
+            Ok(found) => found,
+            Err(e) => {
+                debug!(nodes = asked.len(), error = %e, "pin keeper: finding folders failed");
+                break;
+            }
+        };
+        for uid in asked {
+            let parent = found.remove(&uid);
+            level.extend(parent.clone());
+            parents.insert(uid, parent);
+        }
+    }
+    parents
 }
 
 impl Core {
@@ -394,5 +445,82 @@ mod tests {
         assert!(backlog.all);
         assert_eq!(backlog.nodes.len(), 1);
         assert!(!backlog.is_empty());
+    }
+
+    /// A Drive of `parents`, of which only `mounted` is in the tree. It counts
+    /// the requests.
+    struct Folders {
+        parents: HashMap<NodeUid, NodeUid>,
+        mounted: NodeUid,
+        asked: Mutex<Vec<usize>>,
+        broken: bool,
+    }
+
+    impl KeeperHost for Folders {
+        fn locate(&self, uid: &NodeUid) -> Option<(u64, u64, bool)> {
+            (*uid == self.mounted).then_some((1, 1, true))
+        }
+
+        fn remote_parents(&self, uids: &[NodeUid]) -> CoreResult<HashMap<NodeUid, NodeUid>> {
+            self.asked.lock().push(uids.len());
+            if self.broken {
+                return Err(CoreError::internal("no answer"));
+            }
+            let parent = |uid: &NodeUid| Some((uid.clone(), self.parents.get(uid)?.clone()));
+            Ok(uids.iter().filter_map(parent).collect())
+        }
+
+        fn pin_subtree_files(&self, _: u64) -> CoreResult<Vec<u64>> {
+            unreachable!()
+        }
+
+        fn ensure_children(&self, _: u64) -> Result<(), Errno> {
+            unreachable!()
+        }
+
+        fn kept_file(&self, _: u64) -> Option<KeptFile> {
+            unreachable!()
+        }
+
+        fn fetch_pinned(&self, _: &NodeUid, _: &str, _: i64, _: u64) -> CoreResult<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn the_folders_of_many_pins_are_asked_for_a_level_at_a_time() {
+        let uid = |name: &str| parse_uid(&format!("vol~{name}")).unwrap();
+        // 300 pinned files in a folder that is not mounted, and one in a
+        // folder below the mounted one.
+        let mut folders = Folders {
+            parents: HashMap::from([
+                (uid("album"), uid("removed")),
+                (uid("removed"), uid("computer")),
+                (uid("plan"), uid("work")),
+                (uid("work"), uid("root")),
+                (uid("root"), uid("above")),
+            ]),
+            mounted: uid("root"),
+            asked: Mutex::default(),
+            broken: false,
+        };
+        let photos: Vec<NodeUid> = (0..300).map(|n| uid(&format!("photo{n}"))).collect();
+        for photo in &photos {
+            folders.parents.insert(photo.clone(), uid("album"));
+        }
+        let pins = || photos.iter().cloned().chain([uid("plan")]).collect();
+        let shutdown = Shutdown::default();
+
+        let parents = parents_of(&folders, &shutdown, pins());
+        assert_eq!(*folders.asked.lock(), [301, 2, 1, 1]);
+        assert_eq!(parents[&photos[7]], Some(uid("album")));
+        assert_eq!(parents[&uid("computer")], None, "the top of its share");
+        assert_eq!(parents[&uid("work")], Some(uid("root")));
+        assert!(!parents.contains_key(&uid("root")), "it is in the tree");
+
+        // Without an answer the pins are looked for one by one, and those that
+        // fail are tried again later.
+        folders.broken = true;
+        assert!(parents_of(&folders, &shutdown, pins()).is_empty());
     }
 }
