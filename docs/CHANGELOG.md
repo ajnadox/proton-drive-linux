@@ -32,6 +32,8 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
   when the answer to its upload was lost (B423).
 - **A damaged database is refused at start** when a table or column is missing, with an error that says which.
   It used to open and fail later (B56).
+- **A Drive that Proton refuses to open** is tried again less and less often, up to every half hour, instead of
+  every two minutes for good. Signing in or **Retry** still tries at once (B263).
 - **The client builds on musl**, which Alpine Linux uses.
 - **Video thumbnails** no longer download a video twice when the app asks again just as one is made (B413), and
   no longer stay off until a restart when ffmpeg was slow to start (B414).

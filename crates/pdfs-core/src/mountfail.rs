@@ -32,6 +32,28 @@ impl RootLookup {
     }
 }
 
+/// Proton refused the stored session on a cold start with no cached root.
+#[derive(Debug, thiserror::Error)]
+#[error("Proton refused the session ({0}); run `pdfs login`")]
+pub struct SessionRefused(pub proton_sdk::ProtonError);
+
+/// Whether the next attempt fails with `error` as well, unless something
+/// changes on the account: Proton answered and refused, or the answer cannot be
+/// decrypted.
+///
+/// An answer without one of Proton's own codes is no refusal. A proxy or the
+/// sign-in page of a public network gives those, and they go away.
+pub fn is_lasting(error: &proton_sdk::ProtonError) -> bool {
+    use proton_sdk::{ProtonError, api::ResponseCode};
+    match error {
+        ProtonError::Api(refusal) => {
+            refusal.code != ResponseCode::Unknown && !refusal.is_retriable()
+        }
+        ProtonError::Crypto(_) | ProtonError::KeysLocked | ProtonError::InvalidOperation(_) => true,
+        ProtonError::Transport(_) | ProtonError::Serialization(_) => false,
+    }
+}
+
 /// The last failed mount attempt.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct MountFailure {

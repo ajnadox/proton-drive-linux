@@ -97,7 +97,6 @@ now names the file too, as Drive does.
 | Entry | Title | What is left |
 |---|---|---|
 | [B270](#b270--one-file-left-in-a-mirror-folder-clears-the-wipe-guard-for-all-the-others) | One file left in a mirror folder clears the wipe guard for all the others | A loss under nine in ten still goes through; no choice offered in the app. Needs a decision on #395 |
-| [B263](#b263--a-mount-that-can-never-succeed-retries-every-5-s-and-tells-only-the-journal) | A mount that can never succeed retries every 5 s and tells only the journal | Errors no retry fixes back off like network errors |
 | [B64](#b64--stable-publishing-lacks-data-safety-and-recovery-gates-crit-12) | Stable publishing lacks data-safety and recovery gates (CRIT-12) | Recovery approval before a release. Needs the maintainer's decision |
 
 ### Fixed, not verified live
@@ -109,6 +108,7 @@ a live account since.
 |---|---|
 | [B423](#b423--a-file-deleted-and-made-again-around-a-restart-gets-a-conflict-copy) | A file deleted and made again around a restart gets a conflict copy |
 | [B56](#b56--database-schema-version-parsing-fails-open-high-13) | Database schema version parsing fails open (HIGH-13) |
+| [B263](#b263--a-mount-that-can-never-succeed-retries-every-5-s-and-tells-only-the-journal) | A mount that can never succeed retries every 5 s and tells only the journal |
 | [B414](#b414--a-slow-start-of-ffmpeg-turns-video-thumbnails-off) | A slow start of ffmpeg turns video thumbnails off |
 | [B413](#b413--a-thumbnail-just-made-is-made-again) | A thumbnail just made is made again |
 | [B417](#b417--what-is-written-while-a-conflict-copy-is-made-is-lost) | What is written while a conflict copy is made is lost |
@@ -4968,7 +4968,7 @@ and stop.
 
 ### B263 — A mount that can never succeed retries every 5 s and tells only the journal
 
-**Status:** Partly fixed. A cold root lookup that needs account keys waits for recovery. Other persistent startup errors still back off and retry.
+**Status:** Fixed (unverified)
 **Found:** 2026-10-31, issue #40: the app showed "Connecting… waiting for the Proton Drive
 service" for days, `pdfs diagnose` only reported the control socket missing, and the reporter
 uninstalled.
@@ -4996,9 +4996,16 @@ the error is written nowhere a front end can read it.
 - The app shows "Can't open your Drive" with the error and a Retry button instead of
   "Connecting…". The tray says "Signed in as … — can't open your Drive". `pdfs diagnose` reports
   `[FAIL] mount: failing for …`. `systemctl --user status` shows the error as the unit's status.
-- With no cached root, a locked keychain or a missing decryption key parks the daemon until Retry or a fresh login restarts the service (#40). Other crypto and HTTP errors still use the bounded retry schedule.
+- With no cached root, a locked keychain or a missing decryption key parks the daemon until Retry or a fresh login restarts the service (#40).
+- Any other error the next attempt gets as well doubles to half an hour instead of two minutes
+  (`lasting_retry_delay` in `crates/pdfs-daemon/src/lib.rs`): Proton refused with a code of its own
+  that is not worth a retry, refused the session, or sent something that cannot be decrypted
+  (`mountfail::is_lasting`). That is 48 attempts a day instead of 720. An answer without one of
+  Proton's codes keeps the two minutes, since a proxy or the sign-in page of a public network gives
+  those. A login or Retry starts the service again at once.
 
-**Test:** `a_failing_mount_backs_off_to_a_ceiling` in `pdfs-cli`;
+**Test:** `a_failing_mount_backs_off_to_a_ceiling` and
+`a_mount_proton_refuses_is_tried_less_and_less_often` in `pdfs-daemon`;
 `a_recorded_failure_reads_back_until_cleared` in `pdfs-core`. On 2026-10-31 a second
 `pdfs daemon` beside the running one failed on the database lock three times in 18 s (at 0, 5
 and 15 s) and recorded `attempts: 3` with the lock error.
