@@ -1418,9 +1418,6 @@ impl ContentCache {
     pub fn clone_or_copy(src: &Path, dst: &Path) -> Result<u64> {
         use std::os::fd::AsRawFd as _;
 
-        // `_IOW(0x94, 9, int)` — the whole-file reflink ioctl.
-        const FICLONE: libc::c_ulong = 0x4004_9409;
-
         let source = std::fs::File::open(src)?;
         let len = source.metadata()?.len();
         let target = std::fs::OpenOptions::new()
@@ -1431,7 +1428,7 @@ impl ContentCache {
 
         // SAFETY: both descriptors are owned and open; FICLONE takes the source
         // fd by value and writes nothing back through the pointer-shaped arg.
-        if unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+        if unsafe { libc::ioctl(target.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
             return Ok(len);
         }
 
