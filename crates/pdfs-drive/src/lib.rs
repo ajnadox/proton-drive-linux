@@ -30,7 +30,8 @@ use proton_drive_rs::proton_sdk::error::{ProtonError, Result};
 use proton_drive_rs::proton_sdk::ids::{DriveEventId, LinkId, NodeUid, ShareId, VolumeId};
 use proton_drive_rs::{
     AvailableNameTarget, Device, DeviceType, DriveEvent, DriveEventScopeId, Node, NodeKind,
-    NodeMoveItem, ProtonDriveClient, RevisionReader, Thumbnail, ThumbnailType, TrashedNode,
+    NodeMoveItem, ProtonDriveClient, Revision, RevisionReader, Thumbnail, ThumbnailType,
+    TrashedNode,
 };
 
 pub use proton_drive_rs::{RevisionUpload, SealedUpload};
@@ -88,6 +89,8 @@ pub trait DriveApi: Send + Sync {
         contents: &[u8],
     ) -> Result<NodeUid>;
 
+    /// A new file, and the id Drive gave its revision: a read right after an
+    /// upload can miss the file.
     #[allow(clippy::too_many_arguments)]
     async fn upload_file_from_dyn(
         &self,
@@ -99,8 +102,10 @@ pub trait DriveApi: Send + Sync {
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
         aead: bool,
-    ) -> Result<NodeUid>;
+    ) -> Result<SealedUpload>;
 
+    /// A new file `name`, in place of a draft of it an earlier attempt left,
+    /// and the id of its first revision.
     #[allow(clippy::too_many_arguments)]
     async fn upload_file_replacing_draft_from_dyn(
         &self,
@@ -112,8 +117,10 @@ pub trait DriveApi: Send + Sync {
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
         aead: bool,
-    ) -> Result<NodeUid>;
+    ) -> Result<SealedUpload>;
 
+    /// A new revision of `file_uid`, and the id Drive gave it: a read right
+    /// after can still answer with the revision before.
     async fn upload_new_revision_from_dyn(
         &self,
         file_uid: &NodeUid,
@@ -121,7 +128,7 @@ pub trait DriveApi: Send + Sync {
         intended_size: i64,
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
-    ) -> Result<()>;
+    ) -> Result<SealedUpload>;
 
     /// A new revision of `file_uid`, only over the revision `expected`. See
     /// [`ProtonDriveClient::upload_new_revision_over`].
@@ -157,6 +164,16 @@ pub trait DriveApi: Send + Sync {
         revision_id: &str,
         writer: &mut (dyn Write + Send),
     ) -> Result<()>;
+
+    /// See [`ProtonDriveClient::enumerate_revisions`].
+    async fn enumerate_revisions(&self, file_uid: &NodeUid) -> Result<Vec<Revision>>;
+
+    /// See [`ProtonDriveClient::restore_revision`]: Drive applies it in the
+    /// background, after it has answered.
+    async fn restore_revision(&self, file_uid: &NodeUid, revision_id: &str) -> Result<()>;
+
+    /// See [`ProtonDriveClient::delete_revision`].
+    async fn delete_revision(&self, file_uid: &NodeUid, revision_id: &str) -> Result<()>;
 
     async fn rename_node(
         &self,
@@ -250,7 +267,7 @@ impl dyn DriveApi {
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
         aead: bool,
-    ) -> Result<NodeUid> {
+    ) -> Result<SealedUpload> {
         self.upload_file_from_dyn(
             parent_uid,
             name,
@@ -275,7 +292,7 @@ impl dyn DriveApi {
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
         aead: bool,
-    ) -> Result<NodeUid> {
+    ) -> Result<SealedUpload> {
         self.upload_file_replacing_draft_from_dyn(
             parent_uid,
             name,
@@ -296,7 +313,7 @@ impl dyn DriveApi {
         intended_size: i64,
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
-    ) -> Result<()> {
+    ) -> Result<SealedUpload> {
         self.upload_new_revision_from_dyn(
             file_uid,
             &mut reader,
@@ -449,8 +466,8 @@ impl DriveApi for ProtonDriveClient {
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
         aead: bool,
-    ) -> Result<NodeUid> {
-        ProtonDriveClient::upload_file_from(
+    ) -> Result<SealedUpload> {
+        ProtonDriveClient::upload_file_sealed(
             self,
             parent_uid,
             name,
@@ -474,8 +491,8 @@ impl DriveApi for ProtonDriveClient {
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
         aead: bool,
-    ) -> Result<NodeUid> {
-        ProtonDriveClient::upload_file_replacing_draft_from(
+    ) -> Result<SealedUpload> {
+        ProtonDriveClient::upload_file_replacing_draft_sealed(
             self,
             parent_uid,
             name,
@@ -496,8 +513,8 @@ impl DriveApi for ProtonDriveClient {
         intended_size: i64,
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
-    ) -> Result<()> {
-        ProtonDriveClient::upload_new_revision_from(
+    ) -> Result<SealedUpload> {
+        ProtonDriveClient::upload_new_revision_sealed(
             self,
             file_uid,
             reader,
@@ -558,6 +575,18 @@ impl DriveApi for ProtonDriveClient {
     ) -> Result<()> {
         ProtonDriveClient::download_revision_to(self, file_uid, revision_id, &mut &mut *writer)
             .await
+    }
+
+    async fn enumerate_revisions(&self, file_uid: &NodeUid) -> Result<Vec<Revision>> {
+        ProtonDriveClient::enumerate_revisions(self, file_uid).await
+    }
+
+    async fn restore_revision(&self, file_uid: &NodeUid, revision_id: &str) -> Result<()> {
+        ProtonDriveClient::restore_revision(self, file_uid, revision_id).await
+    }
+
+    async fn delete_revision(&self, file_uid: &NodeUid, revision_id: &str) -> Result<()> {
+        ProtonDriveClient::delete_revision(self, file_uid, revision_id).await
     }
 
     async fn rename_node(
@@ -720,22 +749,99 @@ pub fn remote_name_is_safe(name: &str) -> bool {
         && !name.contains(['/', '\0'])
 }
 
-/// A coarse MIME type guessed from a file name's extension; Proton stores this
-/// on the node but an exact value is not required for correctness.
+/// The media type for a file name, from its extension. Proton's web and mobile
+/// apps go by it to choose how to open a file. `application/octet-stream` when
+/// the extension says nothing.
 pub fn media_type_for(name: &str) -> &'static str {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("txt" | "md" | "log") => "text/plain",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("pdf") => "application/pdf",
-        Some("json") => "application/json",
-        Some("html" | "htm") => "text/html",
-        _ => "application/octet-stream",
+    media_type_of_extension(name).unwrap_or("application/octet-stream")
+}
+
+fn media_type_of_extension(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        // The registered type is `text/markdown`; every client shows this one.
+        "md" => Some("text/plain"),
+        // MPEG transport stream to the table, TypeScript to most people.
+        "ts" => None,
+        ext => mime_guess::from_ext(ext).first_raw(),
     }
+}
+
+/// The media type to send with a rename of a file that has `current` on Drive
+/// to `new_name`: the one of the new extension, or `current` when that says
+/// nothing. Always sent, since a rename without one leaves the field empty in
+/// the request. A Proton Docs document stays one under any name.
+pub fn media_type_renamed(current: &str, new_name: &str) -> String {
+    if proton_drive_rs::is_proton_document(current) {
+        return current.to_owned();
+    }
+    match media_type_of_extension(new_name) {
+        Some(media_type) => media_type.to_owned(),
+        None if current.is_empty() => media_type_for(new_name).to_owned(),
+        None => current.to_owned(),
+    }
+}
+
+/// Give `node` the name `name` as a rename on Drive does, its media type
+/// included ([`media_type_renamed`]). A second rename sends the type the node
+/// has here, so the old one would come back with it.
+pub fn rename_node_to(node: &mut Node, name: &str) {
+    if let NodeKind::File { media_type, .. } = &mut node.kind {
+        *media_type = media_type_renamed(media_type, name);
+    }
+    node.name = name.to_owned();
 }
 
 /// An in-memory Drive and the seeded randomness the simulations share.
 #[cfg(feature = "sim")]
 pub mod sim;
+
+#[cfg(test)]
+mod media_type_tests {
+    use super::{media_type_for, media_type_renamed};
+
+    #[test]
+    fn a_name_gives_the_media_type_of_its_extension() {
+        for (name, media_type) in [
+            ("a.txt", "text/plain"),
+            ("a.md", "text/plain"),
+            ("a.log", "text/plain"),
+            ("a.PNG", "image/png"),
+            ("a.jpeg", "image/jpeg"),
+            ("a.gif", "image/gif"),
+            ("a.pdf", "application/pdf"),
+            ("a.json", "application/json"),
+            ("a.htm", "text/html"),
+            ("a.webp", "image/webp"),
+            ("a.svg", "image/svg+xml"),
+            ("a.mp4", "video/mp4"),
+            ("a.mp3", "audio/mpeg"),
+            ("a.zip", "application/zip"),
+            (
+                "a.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            ("a.odt", "application/vnd.oasis.opendocument.text"),
+            ("a.ts", "application/octet-stream"),
+            ("a.unheard-of", "application/octet-stream"),
+            ("Makefile", "application/octet-stream"),
+        ] {
+            assert_eq!(media_type_for(name), media_type, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_rename_keeps_a_media_type_the_new_name_says_nothing_about() {
+        assert_eq!(
+            media_type_renamed("application/octet-stream", "a.pdf"),
+            "application/pdf"
+        );
+        assert_eq!(
+            media_type_renamed("application/pdf", "a.old"),
+            "application/pdf"
+        );
+        assert_eq!(media_type_renamed("", "a"), "application/octet-stream");
+        let document = "application/vnd.proton.doc";
+        assert_eq!(media_type_renamed(document, "a.pdf"), document);
+    }
+}

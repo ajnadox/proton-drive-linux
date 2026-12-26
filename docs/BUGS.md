@@ -69,29 +69,18 @@ original wording.
 | Entry | Title | What is left |
 |---|---|---|
 | [B307](#b307--a-write-in-the-echoes-simulation-can-wait-20-s-for-a-drive-call-that-never-answers) | A write in the echoes simulation can wait 20 s for a Drive call that never answers | Cause not found; seen once in CI |
-| [B275](#b275--on-a-slow-link-a-files-last-write-can-land-only-in-a-conflict-copy) | On a slow link, a file's last write can land only in a conflict copy | Cause not found; seen once in CI |
-| [B134](#b134--a-file-deleted-online-while-the-drain-checks-its-write-is-kept-as-a-conflict-copy) | A file deleted online while the drain checks its write is kept as a conflict copy | Only with `local_first` off |
 | [B91](#b91--the-daemon-hung-overnight-and-nothing-could-say-what-it-was-waiting-on) | The daemon hung overnight, and nothing could say what it was waiting on | The cause is not diagnosed; the daemon now reports where it is stuck and is restarted |
-| [B67](#b67--fresh-state-restore-can-silently-select-a-new-device-high-22) | Fresh-state restore can silently select a new device (HIGH-22) | An ambiguous device after a loss of local state is not asked about |
 | [B65](#b65--release-artifacts-lack-supply-chain-verification-med-11) | Release artifacts lack supply-chain verification (MED-11) | No SBOM, provenance or checksums |
-| [B10](#b10--glib-critical-when-the-launcher-closes-over-an-in-flight-open) | GLib critical when the launcher closes over an in-flight open |  |
 
 ### Partly fixed
 
 | Entry | Title | What is left |
 |---|---|---|
 | [B270](#b270--one-file-left-in-a-mirror-folder-clears-the-wipe-guard-for-all-the-others) | One file left in a mirror folder clears the wipe guard for all the others | A loss under nine in ten still goes through; no choice offered in the app |
-| [B269](#b269--a-restore-that-skipped-every-folder-reports-success) | A restore that skipped every folder reports success | The app shows the result only in the activity feed; no offer to replace or reset the folder in the way |
 | [B263](#b263--a-mount-that-can-never-succeed-retries-every-5-s-and-tells-only-the-journal) | A mount that can never succeed retries every 5 s and tells only the journal | Errors no retry fixes back off like network errors |
-| [B262](#b262--watching-a-large-synced-folder-holds-up-the-sync-engine-and-a-failed-watch-is-never-retried) | Watching a large synced folder holds up the sync engine, and a failed watch is never retried | The first pass still waits for the watch; a failed watch is not shown in the app |
-| [B259](#b259--the-sync-engine-can-die-or-hang-and-nothing-shows-it-until-a-restart) | The sync engine can die or hang, and nothing shows it until a restart | No pass deadline; an ended engine is reported, not restarted; the trigger in #53 is not known |
-| [B72](#b72--pdfs-trash-never-returns) | `pdfs trash` never returns | The slowness of the first refresh is unmeasured |
-| [B71](#b71--conflict-sweep-is-not-production-ready-auto-trash-loop-crit-13) | Conflict sweep is not production-ready (auto-trash loop, CRIT-13) | Items 5 to 10 of the entry |
-| [B68](#b68--profile-backup-cannot-be-written-to-the-device-root) | Profile backup cannot be written to the device root | Backup health is not shown in the app; the restore was not re-run |
+| [B259](#b259--the-sync-engine-can-die-or-hang-and-nothing-shows-it-until-a-restart) | The sync engine can die or hang, and nothing shows it until a restart | No pass deadline; the trigger in #53 is not known |
 | [B64](#b64--stable-publishing-lacks-data-safety-and-recovery-gates-crit-12) | Stable publishing lacks data-safety and recovery gates (CRIT-12) | Recovery approval before a release |
-| [B57](#b57--event-cursor-can-advance-past-unapplied-state-high-14) | Event cursor can advance past unapplied state (HIGH-14) | Database and apply fault tests |
 | [B56](#b56--database-schema-version-parsing-fails-open-high-13) | Database schema version parsing fails open (HIGH-13) | Checking the tables against the version |
-| [B12](#b12--cold-enumeration-is-slow-per-entry-and-goes-superlinear-past-500) | Cold enumeration is slow per entry, and goes superlinear past ~500 | The attribute-invalidation follow-up is unverified |
 | [B8](#b8--no-way-to-complete-a-captcha-so-a-gated-sign-in-is-unrecoverable) | No way to complete a CAPTCHA, so a gated sign-in is unrecoverable | Not tested against a real verification request |
 
 ### Fixed, not verified live
@@ -101,10 +90,85 @@ a live account since.
 
 | Entry | Title |
 |---|---|
+| [B384](#b384--a-crash-between-two-steps-of-a-save-loses-a-synced-write) | A crash between two steps of a save loses a synced write |
+| [B385](#b385--a-crash-during-an-upload-makes-the-next-save-a-conflict-copy) | A crash during an upload makes the next save a conflict copy |
+| [B386](#b386--a-crash-during-a-rename-over-a-file-loses-that-file) | A crash during a rename over a file loses that file |
+| [B387](#b387--an-append-after-two-crashes-writes-zeros-over-the-file) | An append after two crashes writes zeros over the file |
+| [B388](#b388--a-renamed-file-whose-upload-was-not-answered-is-uploaded-twice) | A renamed file whose upload was not answered is uploaded twice |
+| [B389](#b389--a-synced-folder-deletes-a-file-another-device-just-changed) | A synced folder deletes a file another device just changed |
+| [B390](#b390--deleting-a-file-can-trash-another-devices-empty-file) | Deleting a file can trash another device's empty file |
+| [B391](#b391--a-synced-folder-never-follows-a-file-that-became-a-folder) | A synced folder never follows a file that became a folder |
+| [B392](#b392--a-file-moved-away-at-the-same-moment-makes-a-new-one-a-conflict-copy) | A file moved away at the same moment makes a new one a conflict copy |
+| [B393](#b393--a-killed-daemon-can-leave-a-program-hanging-for-good) | A killed daemon can leave a program hanging for good |
+| [B394](#b394--a-crash-right-after-a-new-file-landed-makes-the-next-save-a-conflict-copy) | A crash right after a new file landed makes the next save a conflict copy |
+| [B396](#b396--windows-a-move-under-a-new-name-is-refused-for-the-old-one) | Windows: a move under a new name is refused for the old one |
+| [B397](#b397--windows-a-file-replaced-just-before-a-restart-comes-back) | Windows: a file replaced just before a restart comes back |
+| [B398](#b398--a-change-queued-as-its-file-is-deleted-is-tried-for-ever) | A change queued as its file is deleted is tried for ever |
+| [B399](#b399--a-kill-as-a-file-is-made-leaves-an-empty-conflict-copy) | A kill as a file is made leaves an empty conflict copy |
+| [B400](#b400--a-kill-as-a-save-is-queued-leaves-a-small-file-in-the-cache) | A kill as a save is queued leaves a small file in the cache |
+| [B401](#b401--windows-a-kill-as-a-folder-is-made-later-takes-files-off-the-pc) | Windows: a kill as a folder is made later takes files off the PC |
+| [B402](#b402--a-mirror-pass-fails-on-a-folder-that-became-a-file) | A mirror pass fails on a folder that became a file |
+| [B403](#b403--a-file-whose-upload-was-not-answered-gets-a-conflict-copy-after-a-restart) | A file whose upload was not answered gets a conflict copy after a restart |
+| [B404](#b404--two-files-that-swap-names-offline-end-with-a-conflict-name) | Two files that swap names offline end with a conflict name |
+| [B405](#b405--a-file-moved-out-of-a-folder-that-is-then-deleted-is-stuck-in-the-trash) | A file moved out of a folder that is then deleted is stuck in the trash |
+| [B406](#b406--a-save-is-lost-when-the-daemon-is-killed-as-the-new-files-upload-is-confirmed) | A save is lost when the daemon is killed as the new file's upload is confirmed |
+| [B407](#b407--a-new-file-deleted-just-before-a-kill-comes-back-empty) | A new file deleted just before a kill comes back empty |
+| [B408](#b408--a-file-drive-made-moments-ago-is-taken-for-deleted-after-a-restart) | A file Drive made moments ago is taken for deleted after a restart |
+| [B409](#b409--a-file-moved-during-an-upload-shows-in-two-folders) | A file moved during an upload shows in two folders |
+| [B410](#b410--files-that-took-each-others-names-after-lost-answers-leave-conflict-copies) | Files that took each other's names after lost answers leave conflict copies |
+| [B411](#b411--a-file-renamed-just-before-a-kill-keeps-its-old-name-in-the-mount) | A file renamed just before a kill keeps its old name in the mount |
+| [B412](#b412--a-folder-moved-offline-into-a-new-one-of-its-name-forks-it) | A folder moved offline into a new one of its name forks it |
+| [B383](#b383--two-stores-of-one-file-at-once-can-fail-or-cache-the-wrong-revision) | Two stores of one file at once can fail, or cache the wrong revision |
+| [B382](#b382--a-restore-on-a-new-computer-syncs-what-the-old-one-left-out) | A restore on a new computer syncs what the old one left out |
+| [B380](#b380--a-file-renamed-as-its-upload-finishes-stays-under-its-old-name-too) | A file renamed as its upload finishes stays under its old name too |
+| [B381](#b381--a-settings-change-can-give-up-while-another-process-saves-several) | A settings change can give up while another process saves several |
+| [B378](#b378--a-volume-that-was-closed-to-us-is-polled-forever) | A volume that was closed to us is polled forever |
+| [B377](#b377--an-invitee-who-joins-proton-stays-invited-as-external) | An invitee who joins Proton stays invited as external |
+| [B374](#b374--an-album-still-shows-a-photo-just-taken-out-of-it) | An album still shows a photo just taken out of it |
+| [B373](#b373--history-opens-with-its-first-heading-out-of-sight) | History opens with its first heading out of sight |
+| [B372](#b372--file-thumbnails-stay-away-after-a-folder-is-read-again) | File thumbnails stay away after a folder is read again |
+| [B371](#b371--markers-of-single-photos-on-the-places-map-stay-empty) | Markers of single photos on the Places map stay empty |
+| [B370](#b370--places-reads-the-whole-library-again-after-every-change) | Places reads the whole library again after every change |
+| [B369](#b369--most-photos-with-a-location-are-missing-from-places) | Most photos with a location are missing from Places |
+| [B368](#b368--a-new-file-can-stay-empty-when-the-database-is-busy-for-a-moment) | A new file can stay empty when the database is busy for a moment |
+| [B367](#b367--a-new-file-whose-size-was-not-read-back-shows-a-wrong-size-and-cannot-be-opened-offline) | A new file whose size was not read back shows a wrong size and cannot be opened offline |
+| [B366](#b366--a-folder-read-as-an-event-drops-its-listing-keeps-the-old-one) | A folder read as an event drops its listing keeps the old one |
+| [B365](#b365--a-file-renamed-as-its-create-lands-can-keep-its-old-media-type) | A file renamed as its create lands can keep its old media type |
+| [B364](#b364--a-file-renamed-as-its-create-is-adopted-can-still-get-its-old-name-back) | A file renamed as its create is adopted can still get its old name back |
+| [B363](#b363--a-rename-made-while-its-folder-is-listed-comes-undone) | A rename made while its folder is listed comes undone |
+| [B362](#b362--a-change-made-before-the-event-feed-was-first-read-is-never-seen) | A change made before the event feed was first read is never seen |
+| [B361](#b361--a-stop-while-remote-changes-are-applied-can-lose-one-of-them) | A stop while remote changes are applied can lose one of them |
+| [B360](#b360--a-file-cannot-be-kept-offline-while-its-upload-waits) | A file cannot be kept offline while its upload waits |
+| [B359](#b359--a-change-made-while-a-folder-is-listed-is-missed) | A change made while a folder is listed is missed |
+| [B358](#b358--a-file-renamed-onto-one-that-was-just-renamed-itself-gets-a-conflict-name) | A file renamed onto one that was just renamed itself gets a conflict name |
+| [B356](#b356--a-request-for-a-new-file-fails-as-its-create-lands) | A request for a new file fails as its create lands |
+| [B355](#b355--a-new-file-deleted-as-its-create-lands-comes-back) | A new file deleted as its create lands comes back |
+| [B354](#b354--a-mirror-pass-takes-its-own-upload-for-another-computers-edit) | A mirror pass takes its own upload for another computer's edit |
+| [B353](#b353--a-renamed-file-keeps-the-media-type-of-its-old-name-on-drive) | A renamed file keeps the media type of its old name on Drive |
+| [B352](#b352--an-edit-saved-on-another-device-just-before-an-upload-is-replaced-by-it) | An edit saved on another device just before an upload is replaced by it |
+| [B351](#b351--an-open-file-reads-as-damaged-when-it-is-replaced-just-as-its-create-lands) | An open file reads as damaged when it is replaced just as its create lands |
+| [B350](#b350--a-folder-can-read-as-empty-for-a-moment-and-a-rename-can-replace-it-with-its-files) | A folder can read as empty for a moment, and a rename can replace it with its files |
+| [B349](#b349--a-deleted-file-stays-on-drive-when-the-request-to-trash-it-is-lost) | A deleted file stays on Drive when the request to trash it is lost |
+| [B348](#b348--gnome-keyring-crashed-and-asked-for-the-password-again-while-many-pdfs-commands-ran) | gnome-keyring crashed and asked for the password again while many pdfs commands ran |
+| [B347](#b347--a-large-photos-library-kept-the-daemon-at-full-cpu-on-a-slow-machine) | A large photos library kept the daemon at full CPU on a slow machine |
+| [B346](#b346--an-edit-of-a-proton-docs-document-in-a-mirror-folder-is-refused-on-every-pass) | An edit of a Proton Docs document in a mirror folder is refused on every pass |
+| [B345](#b345--a-create-gives-up-on-a-queued-rename-that-is-only-slow-and-lands-as-a-conflict-copy) | A create gives up on a queued rename that is only slow, and lands as a conflict copy |
+| [B344](#b344--a-daemon-started-while-gnome-keyring-restarted-could-wait-forever) | A daemon started while gnome-keyring restarted could wait forever |
+| [B343](#b343--a-file-deleted-as-its-upload-lands-can-be-listed-again) | A file deleted as its upload lands can be listed again |
+| [B342](#b342--a-file-renamed-while-its-create-is-sent-takes-its-old-name-back-when-it-lands) | A file renamed while its create is sent takes its old name back when it lands |
+| [B341](#b341--a-locked-keyring-left-the-daemon-waiting-forever-to-start-or-to-exit) | A locked keyring left the daemon waiting forever to start or to exit |
+| [B340](#b340--an-upload-read-back-while-drive-still-shows-the-revision-before-keeps-the-old-size) | An upload read back while Drive still shows the revision before keeps the old size |
+| [B339](#b339--a-file-moved-out-of-a-folder-as-the-folder-is-listed-comes-back-to-it) | A file moved out of a folder as the folder is listed comes back to it |
+| [B338](#b338--a-change-written-to-the-database-after-a-newer-one-can-undo-it) | A change written to the database after a newer one can undo it |
+| [B337](#b337--a-file-renamed-as-its-upload-lands-can-get-its-old-name-back) | A file renamed as its upload lands can get its old name back |
+| [B336](#b336--a-restart-during-a-sync-pass-showed-the-folder-as-a-sync-error) | A restart during a sync pass showed the folder as a sync error |
+| [B335](#b335--a-refresh-and-a-restore-left-the-kernel-showing-the-old-file-for-up-to-30-s) | A refresh and a restore left the kernel showing the old file for up to 30 s |
 | [B334](#b334--a-refresh-right-after-an-upload-can-show-the-file-at-its-old-size) | A refresh right after an upload can show the file at its old size |
 | [B333](#b333--a-create-retried-before-drive-lists-its-node-lands-twice-or-as-a-conflict-copy) | A create retried before Drive lists its node lands twice, or as a conflict copy |
 | [B332](#b332--a-new-file-under-a-name-a-lost-create-was-sent-as-lands-as-a-conflict-copy) | A new file under a name a lost create was sent as lands as a conflict copy |
 | [B331](#b331--a-deleted-files-trash-took-a-new-files-node-on-its-way-to-drive-for-its-own) | A deleted file's trash took a new file's node on its way to Drive for its own |
+| [B262](#b262--watching-a-large-synced-folder-holds-up-the-sync-engine-and-a-failed-watch-is-never-retried) | Watching a large synced folder holds up the sync engine, and a failed watch is never retried |
+| [B269](#b269--a-restore-that-skipped-every-folder-reports-success) | A restore that skipped every folder reports success |
 | [B134](#b134--a-file-deleted-online-while-the-drain-checks-its-write-is-kept-as-a-conflict-copy) | A file deleted online while the drain checks its write is kept as a conflict copy |
 | [B275](#b275--on-a-slow-link-a-files-last-write-can-land-only-in-a-conflict-copy) | On a slow link, a file's last write can land only in a conflict copy |
 | [B330](#b330--a-new-folder-whose-create-lands-while-its-parent-is-listed-loses-what-is-made-in-it) | A new folder whose create lands while its parent is listed loses what is made in it |
@@ -143,6 +207,8 @@ a live account since.
 | [B297](#b297--the-simulations-fail-and-hang-when-run-in-parallel-and-nothing-stops-that) | The simulations fail and hang when run in parallel, and nothing stops that |
 | [B296](#b296--a-busy-database-stalls-reads-and-piles-up-diagnostics-threads) | A busy database stalls reads, and piles up diagnostics threads |
 | [B294](#b294--a-mirror-folder-too-large-to-finish-in-one-run-never-syncs-and-holds-back-the-others) | A mirror folder too large to finish in one run never syncs, and holds back the others |
+| [B71](#b71--conflict-sweep-is-not-production-ready-auto-trash-loop-crit-13) | Conflict sweep is not production-ready (auto-trash loop, CRIT-13) |
+| [B67](#b67--fresh-state-restore-can-silently-select-a-new-device-high-22) | Fresh-state restore can silently select a new device (HIGH-22) |
 | [B66](#b66--local-only-pending-data-is-not-protected-at-shutdown-high-21) | Local-only pending data is not protected at shutdown (HIGH-21) |
 | [B291](#b291--on-fedora-45s-oo7-every-saved-sign-in-is-lost-at-the-next-reboot) | On Fedora 45's oo7, every saved sign-in is lost at the next reboot |
 | [B289](#b289--the-takeout-import-mixes-in-other-services-and-drops-location-and-live-photos) | The Takeout import mixes in other services and drops location and live photos |
@@ -279,7 +345,6 @@ a live account since.
 | [B122](#b122--a-rename-across-folders-fails-with-eio-when-the-source-folder-holds-the-new-name) | A rename across folders fails with `EIO` when the source folder holds the new name |
 | [B121](#b121--a-move-right-after-a-rename-fails-with-eio-and-a-rename-across-folders-takes-seconds) | A move right after a rename fails with `EIO`, and a rename across folders takes seconds |
 | [B120](#b120--a-file-queued-in-a-folder-that-has-just-landed-is-put-off-by-five-seconds) | A file queued in a folder that has just landed is put off by five seconds |
-| [B119](#b119--reading-a-file-just-written-through-the-mount-needs-the-network) | Reading a file just written through the mount needs the network |
 | [B118](#b118--creating-a-file-or-folder-through-the-mount-can-fail-with-enoent-although-it-was-made) | Creating a file or folder through the mount can fail with `ENOENT` although it was made |
 | [B112](#b112--folders-shared-by-the-same-person-disappear-from-shared-with-me) | Folders shared by the same person disappear from Shared with me |
 | [B111](#b111--renaming-a-file-back-right-after-renaming-it-fails-with-eio) | Renaming a file back right after renaming it fails with EIO |
@@ -314,6 +379,7 @@ a live account since.
 | [B60](#b60--config-writes-are-non-atomic-and-parse-errors-are-overwritten-high-17) | Config writes are non-atomic and parse errors are overwritten (HIGH-17) |
 | [B59](#b59--private-state-permission-enforcement-fails-open-high-16) | Private state permission enforcement fails open (HIGH-16) |
 | [B58](#b58--control-socket-has-unbounded-frames-and-connections-high-15) | Control socket has unbounded frames and connections (HIGH-15) |
+| [B57](#b57--event-cursor-can-advance-past-unapplied-state-high-14) | Event cursor can advance past unapplied state (HIGH-14) |
 | [B48](#b48--successful-unlink-can-reappear-from-a-stale-remote-listing) | Successful unlink can reappear from a stale remote listing |
 | [B42](#b42--local-delete-failure-is-recorded-as-sync-success-high-12) | Local delete failure is recorded as sync success (HIGH-12) |
 | [B38](#b38--sync-task-panic-could-authorize-destructive-mode-switch-high-08) | Sync task panic could authorize destructive mode switch (HIGH-08) |
@@ -326,6 +392,7 @@ a live account since.
 | [B19](#b19--remote-folder-trashing-on-mode-switch-failure-crit-02) | Remote folder trashing on mode switch failure (CRIT-02) |
 | [B14](#b14--provisional-ciphertext-sizes-make-rsync-read-short-and-abort-the-file) | Provisional (ciphertext) sizes make rsync read short and abort the file |
 | [B13](#b13--rename-over-an-existing-destination-fails-instead-of-replacing-it) | `rename` over an existing destination fails instead of replacing it |
+| [B10](#b10--glib-critical-when-the-launcher-closes-over-an-in-flight-open) | GLib critical when the launcher closes over an in-flight open |
 
 ### Won't fix, not a bug, closed
 
@@ -343,6 +410,11 @@ a live account since.
 
 | Entry | Title |
 |---|---|
+| [B395](#b395--an-on-demand-folder-stays-dead-after-the-daemon-was-killed) | An on-demand folder stays dead after the daemon was killed |
+| [B379](#b379--a-lookup-compares-the-name-with-every-file-of-the-folder) | A lookup compares the name with every file of the folder |
+| [B376](#b376--read-ahead-never-grows-past-two-blocks) | Read-ahead never grows past two blocks |
+| [B375](#b375--reading-files-from-the-mount-ignores-the-download-limit) | Reading files from the mount ignores the download limit |
+| [B357](#b357--a-new-file-that-is-written-slowly-is-uploaded-twice) | A new file that is written slowly is uploaded twice |
 | [B328](#b328--a-file-in-a-freshly-listed-large-folder-read-back-with-zeros-after-its-end) | A file in a freshly listed large folder read back with zeros after its end |
 | [B327](#b327--listing-a-shared-folder-after-its-owner-renamed-something-in-it-panicked) | Listing a shared folder after its owner renamed something in it panicked |
 | [B309](#b309--a-file-renamed-while-its-create-was-read-back-went-back-to-its-old-name) | A file renamed while its create was read back went back to its old name |
@@ -376,6 +448,7 @@ a live account since.
 | [B127](#b127--a-file-created-offline-lands-twice-when-the-answer-to-its-upload-is-lost) | A file created offline lands twice when the answer to its upload is lost |
 | [B126](#b126--a-file-created-offline-under-a-name-an-offline-rename-freed-lands-as-a-conflict-copy) | A file created offline under a name an offline rename freed lands as a conflict copy |
 | [B125](#b125--a-folder-made-offline-fails-with-eio-once-its-listing-is-invalidated) | A folder made offline fails with `EIO` once its listing is invalidated |
+| [B119](#b119--reading-a-file-just-written-through-the-mount-needs-the-network) | Reading a file just written through the mount needs the network |
 | [B117](#b117--an-upload-queued-for-a-file-pdfs-move-moved-is-listed-by-its-raw-id-and-put-off-once) | An upload queued for a file `pdfs move` moved is listed by its raw id and put off once |
 | [B116](#b116--trashing-a-folder-keeps-the-queued-creates-in-its-subfolders) | Trashing a folder keeps the queued creates in its subfolders |
 | [B115](#b115--pdfs-ls-shows-a-files-encrypted-size) | `pdfs ls` shows a file's encrypted size |
@@ -387,8 +460,10 @@ a live account since.
 | [B75](#b75--network-work-on-fusers-single-dispatch-thread-freezes-the-whole-mount) | Network work on fuser's single dispatch thread freezes the whole mount |
 | [B74](#b74--a-drained-create-never-reaches-a-sync-folder-mounts-inode-space-so-the-file-reads-as-empty) | A drained create never reaches a sync-folder mount's inode space, so the file reads as empty |
 | [B73](#b73--unimplemented-fuse-handlers-log-a-warn-per-probe) | Unimplemented FUSE handlers log a WARN per probe |
+| [B72](#b72--pdfs-trash-never-returns) | `pdfs trash` never returns |
 | [B70](#b70--browser-in-flight-temp-files-uploaded-and-conflict-forked-on-the-on-demand-mount) | Browser in-flight temp files uploaded and conflict-forked on the on-demand mount |
 | [B69](#b69--spurious-sync-conflict-copies-from-mtime-keyed-revision-identity-b16b25-root-fix) | Spurious `(sync-conflict)` copies from mtime-keyed revision identity (B16/B25 root fix) |
+| [B68](#b68--profile-backup-cannot-be-written-to-the-device-root) | Profile backup cannot be written to the device root |
 | [B63](#b63--release-version-identity-is-inconsistent-and-unenforced-high-20) | Release version identity is inconsistent and unenforced (HIGH-20) |
 | [B55](#b55--incomplete-local-scans-are-interpreted-as-deletions-crit-11) | Incomplete local scans are interpreted as deletions (CRIT-11) |
 | [B54](#b54--total-wipe-guard-does-not-protect-a-one-entry-baseline-crit-10) | Total-wipe guard does not protect a one-entry baseline (CRIT-10) |
@@ -418,6 +493,7 @@ a live account since.
 | [B18](#b18--subtree-erasure-via-posix-unlink--rmdir-crit-01) | Subtree erasure via POSIX `unlink` / `rmdir` (CRIT-01) |
 | [B17](#b17--fuse-mount-lock-contention-missing-next_attempt_at-in-db-enqueue-and-ioctl-enotty-fix) | FUSE mount lock contention, missing next_attempt_at in DB enqueue, and ioctl ENOTTY fix |
 | [B16](#b16--aria2c-preallocation--rapid-sequential-writes-trigger-false-self-conflict-copies) | aria2c preallocation / rapid sequential writes trigger false self-conflict copies |
+| [B12](#b12--cold-enumeration-is-slow-per-entry-and-goes-superlinear-past-500) | Cold enumeration is slow per entry, and goes superlinear past ~500 |
 | [B11](#b11--a-file-moved-while-its-create-is-still-queued-reads-as-empty) | A file moved while its create is still queued reads as empty |
 | [B9](#b9--enter-did-not-open-the-selected-result-in-the-launcher) | Enter did not open the selected result in the launcher |
 | [B7](#b7--renamed-directory-reads-as-missing-until-the-entry-ttl-expires) | Renamed directory reads as missing until the entry TTL expires |
@@ -438,6 +514,1888 @@ a live account since.
 ## Entries
 
 Newest first.
+
+### B412 — A folder moved offline into a new one of its name forks it
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, slow link seed 5175
+**Where:** `Drain::free_name` in `crates/pdfs-vfs/src/drain/rename.rs`
+
+**Repro:** Offline, rename the folder `y` to `tmp`, make a new `y`, move `tmp` into it as `y/old`, and go online. The
+new folder is on Drive as `y (sync-conflict …)`.
+
+**Cause.** The new folder waits for the old one to free the name, and the old one's move waits for the new folder to
+be there. The wait ends after some tries, and the new folder took a conflict name.
+
+**Fix.** The new folder then moves the old one to a conflict name for a moment, takes its name, and the old one's move
+goes on from there.
+
+**Test:** `sim::daemon::tests::a_folder_moves_into_a_new_one_of_its_name`.
+
+---
+
+### B411 — A file renamed just before a kill keeps its old name in the mount
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, slow link seed 4206
+**Where:** `Db::enqueue_op` and `Db::rewrite_op_target` in `crates/pdfs-store/src/db/ops.rs`
+
+**Repro:** Rename a file and kill the daemon at that moment. After the next start Drive gets the new name, and the mount shows
+the old one until the folder is read from Drive again.
+
+**Cause.** The rename was queued in one transaction and the file's new name written in a later one.
+
+**Fix.** Both are written in one transaction.
+
+**Test:** `db::tests::a_queued_rename_moves_the_row_with_it`.
+
+---
+
+### B410 — Files that took each other's names after lost answers leave conflict copies
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, slow link seed 4097
+**Where:** `Drain::drain_local_node` in `crates/pdfs-vfs/src/drain/create.rs`
+
+**Repro:** Save several new files and lose Drive's answers. Rename each to the name another one was sent with, and let the
+queue run on a slow link.
+
+**Cause.** Each upload waited for its new name before it looked for the file an earlier try had made. That held up whoever
+wanted the name of that file. The wait ends after four tries, and the first in the chain then took a conflict name.
+The one it met on the way did not recognise its own file and uploaded a second one.
+
+**Fix.** An upload takes over what an earlier try made at once, and the rename behind it waits for the name. A change that
+waits for a name is itself waited for, up to about a minute.
+
+**Test:** `sim::daemon::tests::a_chain_of_files_sent_under_each_other_s_names_lands`.
+
+---
+
+### B409 — A file moved during an upload shows in two folders
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, slow link seed 2294
+**Where:** `Core::ensure_children` in `crates/pdfs-fuse/src/listing.rs`
+
+**Repro:** Save a new file and lose the connection before Drive's answer arrives. Move the file to another folder, and list
+the first folder while the upload is made up for. The file stays in both.
+
+**Cause.** The listing was read before Drive's file was known to be this one, and put in the tree after it. The check for that
+looked only for files without an answer.
+
+**Fix.** Such a listing is read again if it has a file that is in another folder by now.
+
+**Test:** None of its own: it takes a listing to overlap the upload. The kill runs cover it.
+
+---
+
+### B408 — A file Drive made moments ago is taken for deleted after a restart
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, slow link seed 2171
+**Where:** `Drain::fetch_settled` in `crates/pdfs-vfs/src/drain/create.rs`
+
+**Repro:** Save a new file, rename it, and kill the daemon as the upload is confirmed. Start it at once.
+
+**Cause.** Drive confirms an upload a moment before it lists the file. The daemon knows and waits, but the next one asked for
+the file, was told that there is none, and dropped the rename. A queued save became a conflict copy the same way.
+
+**Fix.** A file made less than 20 seconds ago that Drive does not know is asked for again.
+
+**Test:** `sim::daemon::tests::a_file_drive_does_not_list_yet_is_not_taken_for_deleted`.
+
+---
+
+### B407 — A new file deleted just before a kill comes back empty
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, slow link seed 2202
+**Where:** `Db::delete_ops_for_uid` in `crates/pdfs-store/src/db/ops.rs`
+
+**Repro:** Make a file, delete it before it is uploaded, and kill the daemon at that moment. The file is back, empty, and is
+never uploaded.
+
+**Cause.** Its upload was dropped in one transaction and the file itself in a later one.
+
+**Fix.** Both go in one transaction.
+
+**Test:** `db::tests::a_queued_create_is_known_with_its_op`.
+
+---
+
+### B406 — A save is lost when the daemon is killed as the new file's upload is confirmed
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, slow link seeds 2292 and 3163
+**Where:** `Recovery` in `crates/pdfs-fuse/src/recovery.rs`
+
+**Repro:** Write a new file, and save or sync it again while its first upload is under way. Kill the daemon just after Drive
+confirmed the upload, before the second save is queued.
+
+**Cause.** The saved bytes are on the disk under the name the file had until Drive gave it one. The next start looked for a
+file of that name, found none and only kept the bytes in the cache, with a warning in the log. The file had its
+first content, here and on Drive.
+
+**Fix.** The start looks up what the file became and queues the bytes for it. For bytes in `staging/` it has to tell a newer
+save from the one that was just uploaded, so a landing upload now records which one it was.
+
+**Test:** `sim::daemon::tests::a_synced_write_to_a_file_that_landed_is_uploaded_after_a_kill`,
+`a_save_staged_as_its_file_landed_is_uploaded_after_a_kill`.
+
+---
+
+### B405 — A file moved out of a folder that is then deleted is stuck in the trash
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, slow link seed 2016
+**Where:** `MOVES_OUT_OF_FOLDER` in `crates/pdfs-store/src/db/ops.rs`
+
+**Repro:** Save a new file into a folder and lose the connection before Drive's answer arrives. Move the file out and delete
+the folder.
+
+**Cause.** The trash of a folder waits for the queued moves out of it. A file whose upload is not answered has no move queued,
+only its upload, which now names the new place. Drive had the file in the folder, trashed it with the folder, and
+refused to move it from then on.
+
+**Fix.** The trash also waits for uploads that were sent into the folder and belong elsewhere by now.
+
+**Test:** `sim::daemon::tests::a_folder_is_not_trashed_while_a_file_sent_into_it_is_unanswered`.
+
+---
+
+### B404 — Two files that swap names offline end with a conflict name
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, slow link seed 2326
+**Where:** `Drain::step_aside` in `crates/pdfs-vfs/src/drain/rename.rs`
+
+**Repro:** Offline, swap the names of two files through a third name, and go online. Or move the last file out of a folder,
+delete the folder, and give the file the folder's name.
+
+**Cause.** The queue holds only the end state of each file, so each rename waits for the other to free its name. After four
+tries one took a conflict name. In the second case the folder's trash waits for the file to leave, and the file for
+the folder's name, for ever.
+
+**Fix.** The rename that is waited for itself moves its file to a conflict name for a moment, and takes the wanted name once
+it is free.
+
+**Test:** `sim::daemon::tests::changes_that_wait_for_each_other_s_names_all_land`.
+
+---
+
+### B403 — A file whose upload was not answered gets a conflict copy after a restart
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, slow link seeds 2116 and 2284
+**Where:** `State::new` in `crates/pdfs-vfs/src/tree.rs`, `Drain::name_is_held` in `crates/pdfs-vfs/src/drain.rs`
+
+**Repro:** Save a new file and lose the connection after Drive made it and before its answer arrives. Then either list the
+folder, rename the file and kill the daemon; or rename the file and give another one its first name.
+
+**Cause.** In the first case the daemon forgot at its end which files it knew only from a listing (the limit B388 left), took
+the file for another's and uploaded it again. In the second the rename of the other file found its name taken on
+Drive by a file nothing was queued for, and took a conflict name.
+
+**Fix.** A start works out again which listed files a waiting create may have made: those in the folder and under the name it
+was sent with that were first heard of after the file was made here. And a rename waits for a create that was sent
+under the name it wants, as a create already did.
+
+**Test:** `sim::daemon::tests::a_listing_ahead_of_a_lost_answer_is_remembered_over_a_restart`,
+`a_rename_waits_for_a_file_sent_under_the_name`.
+
+---
+
+### B402 — A mirror pass fails on a folder that became a file
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, `a_mirror_follows_a_path_that_changes_between_file_and_folder` in CI; three of
+twelve runs on a busy machine
+**Where:** `rewalk_local_tree` and `leave_out` in `crates/pdfs-sync/src/mirror/local.rs`
+
+**Repro:** Change something in a synced folder's subfolder, then replace the subfolder with a file of its name before
+the next pass. The pass ends with "Not a directory", the folder shows a sync error, and nothing is synced until the
+next poll, two minutes later.
+
+**Cause.** The watcher had marked the subfolder, and the pass read it again. A marked folder that is gone was passed
+over, but one that is a file by now failed the pass.
+
+**Fix.** Both are passed over. The listing of the folder above says what is there now.
+
+**Test:** `mirror::tests::a_rewalk_follows_a_marked_folder_that_became_a_file`, and the simulation above.
+
+---
+
+### B401 — Windows: a kill as a folder is made later takes files off the PC
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, a kill run of the Windows client (`proton-drive-windows`)
+**Where:** `Db::enqueue_new_node` in `crates/pdfs-store/src/db/ops.rs`
+
+**Repro:** Make a folder and kill the host at once. Put a file into the folder after the next start. Once the file is
+uploaded it disappears from the folder on the PC. It is still on Drive. Files other devices put into the folder do not
+appear either.
+
+**Cause.** A new folder counts as listed, since there is nothing in it. That was written after the operation that
+makes the folder on Drive, so a kill in between lost it. Windows never lists such a folder again. A file in a folder
+that is not listed counts as moved out of what Windows shows, and was removed. The daemon on Linux lists the folder
+when it is opened.
+
+**Fix.** Both are written in one transaction.
+
+**Test:** `db::tests::a_folder_queued_for_creation_is_listed_and_empty`.
+
+---
+
+### B400 — A kill as a save is queued leaves a small file in the cache
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, a kill run in CI
+**Where:** `ContentCache::discard_unfinished` in `crates/pdfs-store/src/cache.rs`
+
+**Repro:** Kill the daemon as it writes the description of a save it is about to queue. `staging/….json.tmp` stays in
+the cache folder for good. No content is lost: the save is still where it was before.
+
+**Cause.** The next start removes unfinished copies and descriptions without bytes, but not a description that was
+not finished itself.
+
+**Fix.** It removes that too.
+
+**Test:** `cache::tests::an_unaccompanied_staged_blob_survives_a_restart`.
+
+---
+
+### B399 — A kill as a file is made leaves an empty conflict copy
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, a kill run of the Windows client (`proton-drive-windows`)
+**Where:** `Drain::queue_local_node_authorized` in `crates/pdfs-vfs/src/drain/enqueue.rs`
+
+**Repro:** Make a file, kill the daemon at that moment, start it, and make the file again. Drive gets the file, and an
+empty `name (sync-conflict …)` beside it. On Windows the client itself makes the file again at the next start, so
+once is enough.
+
+**Cause.** The create was queued in one transaction, and the file's place in its folder was written in a later one.
+Killed in between, the daemon started with a queued file that no folder showed. The next one of that name was
+another file, and the two met on Drive.
+
+**Fix.** Both are written in one transaction (`Db::enqueue_new_node`).
+
+**Test:** `db::tests::a_queued_create_is_known_with_its_op`.
+
+---
+
+### B398 — A change queued as its file is deleted is tried for ever
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, a test of the Windows client that changes the same files from several threads
+**Where:** `Db::complete_trash_op` in `crates/pdfs-store/src/db/nodes.rs`
+
+**Repro:** Delete a file while its last save or a rename is being queued by another thread. On Windows the watch
+queues saves while Windows announces deletes. The queue never becomes empty.
+
+**Cause.** Deleting a file drops what is queued for it. A rename or an edit queued just after that stayed. Once the
+trash had landed, the rename found the file in the trash and the edit found its staged bytes gone, at every try.
+
+**Fix.** A trash that lands takes with it what was queued for the file after it, and nothing is queued any more
+for a file that was deleted here.
+
+**Test:** `db::tests::a_landed_trash_takes_what_was_queued_after_it`.
+
+---
+
+### B397 — Windows: a file replaced just before a restart comes back
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, a kill run of the Windows client (`proton-drive-windows`)
+**Where:** `Drain::retire_trash_op` in `crates/pdfs-vfs/src/drain/trash.rs`
+
+**Repro:** On Windows, rename a file over another one and end the client at once. Start it again. The replaced file
+can be there again beside the new one under an escaped name, and a later rename or delete under that name is
+refused.
+
+**Cause.** A listing leaves out the files deleted here. It asks the queue, and a list in memory that a delete adds
+to. After a restart that list was empty, and a listing that Drive answered before the trash landed was compared
+with the queue after it. The daemon on Linux fills the list when it starts.
+
+**Fix.** The drain adds the file to the list before the trash leaves the queue.
+
+**Test:** `standalone::tests::a_trash_an_earlier_run_queued_hides_the_file`.
+
+---
+
+### B396 — Windows: a move under a new name is refused for the old one
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, a kill run of the Windows client (`proton-drive-windows`)
+**Where:** `DriveHost::move_rename_remote` in `crates/pdfs-vfs/src/standalone.rs`
+
+**Repro:** On Windows, move `docs\a.txt` to the folder above as `b.txt`, where another `a.txt` is.
+
+**Cause.** The host of the Windows client sent a move and then a rename. The move came first, under the old
+name, which the other file had. Drive refused it, the conflict name did not help because the move came first there
+too, and the move was tried again for ever. What waited for the name in the folder it came from waited as well.
+The daemon on Linux sends one request (B122).
+
+**Fix.** The Windows host sends the same one request.
+
+**Test:** `standalone::tests::a_move_under_a_new_name_meets_neither_name_on_the_way`.
+
+---
+
+### B395 — An on-demand folder stays dead after the daemon was killed
+
+**Status:** Fixed (2026-12-26)
+**Found:** 2026-12-25, acceptance suite on a real account, "a daemon killed at any moment loses nothing that was
+synced" in an on-demand folder
+**Where:** `is_stale_mount` in `crates/pdfs-fuse/src/mount.rs`
+
+**Repro:** Use an on-demand folder, and kill the daemon. The next one starts, but the folder answers "Transport
+endpoint is not connected" until the daemon is started once more.
+
+**Cause.** The daemon clears a dead mount before it mounts the folder again. It asked for the attributes of the
+mount's root to find out. The kernel keeps those for a while and answers for the dead daemon. The mount passed
+for a live one, reading the folder failed, and it was skipped. My files was not affected, since its mountpoint is
+always cleared.
+
+**Fix.** The question goes past the kernel's cache.
+
+**Test:** `sim::kill::tests::a_dead_mount_the_kernel_still_answers_for_is_stale`, and the acceptance case.
+
+---
+
+### B394 — A crash right after a new file landed makes the next save a conflict copy
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, kill runs (`docs/TESTING.md`), good link seed 42
+**Where:** `Db::finish_create` in `crates/pdfs-store/src/db/ops.rs`, `Drain::create_local_node` in
+`crates/pdfs-vfs/src/drain/create.rs`
+
+**Repro:** Save a new file, and kill the daemon in the moment between the upload and the read-back of what Drive
+made. Start it again, save the file and rename it.
+
+**Cause.** The queue entry of a new file goes as soon as the upload is through. What Drive made of it is read
+back and stored after that. After a kill in between, the file was known without its revision, so the next save
+was compared by the file's time on Drive. Drive changes that time on a rename, and the change was taken for
+another device's.
+
+**Fix.** The revision the upload made is recorded as our own in the same transaction that removes the queue
+entry. The check for conflicts already lets a save follow our own revision.
+
+**Test:** `sim::daemon::tests::a_write_after_a_kill_during_a_landing_is_not_a_conflict`,
+`db::tests::a_landed_create_leaves_its_revision_as_ours`, and the kill runs.
+
+---
+
+### B393 — A killed daemon can leave a program hanging for good
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, kill runs (`docs/TESTING.md`), good link seed 8
+**Where:** `end_hung_mount` in `crates/pdfs-fuse/src/mount.rs`, called by `prepare_mountpoint` and
+`Core::restore_sync_folders`
+
+**Repro:** Delete a file in the mount at the moment the daemon hears of a change in the same folder, and kill the
+daemon right then (out of memory, or `kill -9`). The deleting program never returns, and cannot be killed
+either.
+
+**Cause.** The deleting program holds the folder's lock in the kernel until the daemon answers. The daemon's
+notice of the change waits for that lock, in a wait that not even `SIGKILL` ends. So the daemon's last thread
+stayed, and with it the connection the program waited on. The next start removed the mount with a lazy unmount,
+which hides it and leaves what waits on it waiting. If the kernel no longer had the mount's attributes cached,
+the start hung as well, on its first look at the mountpoint.
+
+**Fix.** A start asks a mount that is there already for its attributes, past the kernel's cache. If no answer
+comes within ten seconds, it aborts the connection, which it finds in the mount table. The program gets an
+error, and the old daemon ends. A daemon that is alive answers and is left alone.
+
+**Test:** `sim::kill::tests::a_call_held_up_by_a_killed_daemon_ends_with_the_next_start`, which makes the kernel
+hold a real call, and the kill runs.
+
+---
+
+### B392 — A file moved away at the same moment makes a new one a conflict copy
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, kill runs (`docs/TESTING.md`), good link seed 22
+**Where:** `holds_name` in `crates/pdfs-vfs/src/drain.rs`, used by `Drain::adoptable_twin`,
+`Drain::withdrawn_twin_in` and `Drain::listed_holder`
+
+**Repro:** Move `a.txt` to `y/b.txt` and save a new `b.txt` next to where it was. The connection drops before
+Drive's answer for `b.txt` arrives.
+
+**Cause.** The next try looks for `b.txt` in the folder, to take over what the lost answer was about. It lists the
+folder and then reads what it found, which are two requests. The moved file was still in the list, and was
+read with its new name. It was taken for the holder of the name, and as it is a file this computer knows, the
+search ended there. The new file landed again as `(sync-conflict …)`.
+
+**Fix.** A file counts only when it is in the folder that was searched.
+
+**Test:** `drain::tests::a_node_read_in_another_folder_does_not_hold_the_name`.
+
+---
+
+### B391 — A synced folder never follows a file that became a folder
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, mirror runs (`docs/TESTING.md`), outage seed 3
+**Where:** `crates/pdfs-sync/src/kinds.rs`, `Syncer::settle_kinds` in
+`crates/pdfs-sync/src/mirror/reconcile.rs`
+
+**Repro:** In a folder synced in mirror mode, delete a folder and save a file under its name, here or on another
+device. Or the other way round.
+
+**Cause.** A pass plans each path as a file or as a folder, whichever it is here. A folder here with a file of that
+name on Drive was planned as a folder on both sides, and found in step. The two stayed different, and the
+folder read as synced. A file here with a folder on Drive failed on every pass.
+
+**Fix.** Such a path is taken apart first. The side that did not change since the last sync gives way: this pass
+deletes the old one, with all the checks a deletion has, and the next pass, which follows at once, syncs the new
+one. When both sides changed, the one here is kept as a conflict copy. A folder is kept with what is in it.
+
+**Test:** `kinds::tests` in `pdfs-sync`,
+`sim::daemon::tests::a_mirror_follows_a_path_that_changes_between_file_and_folder`, and the mirror runs.
+
+---
+
+### B390 — Deleting a file can trash another device's empty file
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, kill runs (`docs/TESTING.md`), slow link seed 2
+**Where:** `Drain::withdrawn_twin` in `crates/pdfs-vfs/src/drain/trash.rs`
+
+**Repro:** Save a new file and lose the connection before Drive's answer arrives. Rename the file and delete it.
+Another device has meanwhile made an empty file under the new name.
+
+**Cause.** Drive may have made the file, so the deletion looks for it there. It looked under the name the file had
+last, and only then under the names it was sent with. It was never sent under the last one. An empty file
+there passed for the lost one, since a file can be made empty before its bytes follow. That file went to the
+trash, and the real one stayed on Drive.
+
+**Fix.** The deletion looks only where the file was sent.
+
+**Test:** `sim::daemon::tests::a_file_renamed_and_deleted_does_not_take_another_s_empty_file_along`, and the kill
+runs.
+
+---
+
+### B389 — A synced folder deletes a file another device just changed
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, mirror runs (`docs/TESTING.md`), good link seed 2
+**Where:** `Syncer::trash_remote_file` and `Syncer::trash_remote_dirs` in
+`crates/pdfs-sync/src/mirror/reconcile.rs`
+
+**Repro:** Another device saves a file in a folder synced in mirror mode. Delete the file here before the
+change has been noticed.
+
+**Cause.** A pass acts on its last walk of Drive, which can be minutes old, and on the events since. An upload
+over a file on Drive asks for the file's revision first (B249), and so does a deletion here (B213). A
+deletion on Drive did not. The other device's version went to the trash without ever having been on this
+computer. A folder deleted here took a file with it that another device had just put in it.
+
+**Fix.** The pass reads the file before it trashes it, and lists a folder once what was synced in it is gone.
+What changed since the walk stays, and the next pass downloads it. That is one more request for each file
+or folder deleted.
+
+**Test:** `sim::daemon::tests::a_mirror_does_not_trash_what_another_device_wrote_since_its_walk`, and the
+mirror runs.
+
+---
+
+### B388 — A renamed file whose upload was not answered is uploaded twice
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, reading the code for B390 and B392
+**Where:** `State::known_as_other` in `crates/pdfs-vfs/src/tree.rs`, `Drain::adoptable_twin` and
+`Drain::withdrawn_twin_in` in `crates/pdfs-vfs/src/drain/`
+
+**Repro:** Save a new file and lose the connection after Drive made it and before its answer arrives. Rename the
+file, and list the folder before the upload is tried again.
+
+**Cause.** The next try looks for the file the lost answer was about and takes it over. A file already in the
+tree did not count: it was one an answer or a listing had told of. But the listing can be the first to tell
+of our own file, under the name it was sent with. The upload then landed a second time. If the file had been
+deleted here meanwhile, it stayed on Drive.
+
+**Fix.** The tree remembers which files it knows only from a listing, until something here renames or writes
+them. Such a file may still be the one a create made, and the checks of its bytes and age decide as before.
+A restart works it out again (B403).
+
+**Test:** `sim::daemon::tests::a_listing_ahead_of_a_lost_answer_does_not_make_the_file_another_s`.
+
+---
+
+### B387 — An append after two crashes writes zeros over the file
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, kill runs (`docs/TESTING.md`), good link seeds 6 and 21
+**Where:** `Core::hydrate` in `crates/pdfs-fuse/src/recovery.rs`
+
+**Repro:** Save a new file and kill the daemon as the file is closed. Start it, and kill it again right after
+the upload lands. Start it once more and append to the file: what was there before is zeros, here and on
+Drive.
+
+**Cause.** The first start finds the synced bytes and queues them, and shows the file at their size. It did not
+store that size. Nothing is queued any more once the upload has landed, so the second start had only the
+stored size, which was 0. The append was made over a file taken for empty. Where the stored size was that of
+an earlier save, the file could not be opened for writing.
+
+**Fix.** The start stores the size of every queued write it restores.
+
+**Test:** `sim::daemon::tests::a_start_stores_the_size_of_a_queued_write`, and the kill runs.
+
+---
+
+### B386 — A crash during a rename over a file loses that file
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, kill runs (`docs/TESTING.md`), good link seed 15 and slow link seed 9
+**Where:** `Recovery::settle_replaces` in `crates/pdfs-fuse/src/recovery.rs`, `settle_from_queue` in
+`crates/pdfs-vfs/src/namespace.rs`
+
+**Repro:** `mv new.txt report.txt` over an existing file, with the daemon killed between the two steps
+of the rename: the old file's removal is queued, the rename is not.
+
+**Cause.** The next start undid such a rename (B302): it dropped the queued trash, so that the old file
+stayed. Two cases have nothing to go back to. The trash may have reached Drive already, with the daemon
+killed before it heard so: then the old file was in Drive's trash, though the mount showed it. And an old
+file that was never uploaded was gone with its queued upload. Programs save a file by writing a new one and
+renaming it over the old, so the file was missing under its name until someone looked at the other one.
+
+**Fix.** The next start finishes the rename once the old file is removed here. That needs no answer from
+Drive, so it works offline too. A trash that reached Drive with nothing left in the queue is still undone
+there, as before.
+
+**Test:** `sim::daemon::tests::a_replace_cut_off_after_queueing_its_trash_is_finished`,
+`a_replace_cut_off_over_a_file_whose_create_was_sent_is_finished`, and the kill runs.
+
+---
+
+### B385 — A crash during an upload makes the next save a conflict copy
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, kill runs (`docs/TESTING.md`), good link seed 23 and slow link seed 4
+**Where:** `Drain::revision_conflict` and `Drain::drain_revision` in
+`crates/pdfs-vfs/src/drain/revision.rs`
+
+**Repro:** Save a file, save it again while the first upload is on the wire, and kill the daemon. The
+upload lands. The next daemon keeps the second save as `(sync-conflict …)`, and the file has the first.
+
+**Cause.** Drive then holds a revision this machine sent and never heard of. The bytes it sent say that it is
+ours (B157, B320), but only the daemon's memory had them, and hashed them only once an upload had failed. A
+write that changes part of a file was never matched this way at all.
+
+**Fix.** The SHA-1 of an upload goes into the database before its first byte is sent (table `sent_upload`,
+schema 55), as a create's does (B331), and is forgotten once the revision is recorded in `own_sealed_rev`. A
+partial write goes over such a revision too, if it saw the file at the size Drive has. Once the gaps of a
+partial write are filled, the description beside its bytes says that it is whole; only the queue did, and a
+daemon killed right after the upload went by the description.
+
+**Test:** `uploads_are_noted_until_their_revision_is_known`, and the kill runs.
+
+---
+
+### B384 — A crash between two steps of a save loses a synced write
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, kill runs (`docs/TESTING.md`), good link seed 5
+**Where:** `ContentCache::stage_write_at` in `crates/pdfs-store/src/cache.rs`, `Drain::queue_revision` in
+`crates/pdfs-vfs/src/drain/commit.rs`, `Recovery::reconcile_staging` in
+`crates/pdfs-fuse/src/recovery.rs`
+
+**Repro:** `sim::daemon::tests::a_kill_while_a_write_is_queued_keeps_the_newest_bytes`: save a file twice,
+with `fsync`, and kill the daemon while it takes the second save into its queue.
+
+**Cause.** Closing a file moves its bytes to `staging/`, writes down what they are, queues them, and then
+drops the save they replace. A daemon killed in between left the newest bytes in `staging/` with an older
+save of the file in the queue. The next start took whatever was not queued for the older one and kept it
+aside, with a warning in the log only. The file went back to the save before, though `fsync` had returned.
+Killed a step earlier, the bytes had no description and could not be matched to a file at all.
+
+**Fix.** The description is written before the bytes move, and the note `fsync` left stays until they have.
+The next start tells from the staged names which of two saves is later: it queues one that was never queued
+and drops one that was replaced.
+
+**Test:** The test above, `a_synced_write_is_described_wherever_staging_it_stopped`, and the kill runs.
+
+---
+
+### B383 — Two stores of one file at once can fail, or cache the wrong revision
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, `pinning_a_file_in_an_on_demand_folder_keeps_that_folders_copy` failed once in a full
+simulation run on a busy computer: "cache store: io: No such file or directory".
+**Where:** `store`, `store_file`, `store_block` and `store_thumbnail` in `crates/pdfs-store/src/cache.rs`.
+
+**Repro:** `cache::tests::stores_of_one_file_at_once_keep_content_and_tag_together` and
+`cache::tests::stores_of_one_block_at_once_keep_content_and_tag_together`.
+
+**Cause.** A store writes a temp file, renames it over the cached one and then writes the tag that says which
+revision it is. The temp name was made from the node alone. A pin that downloads a file while its upload
+lands stores the same node twice at once, and one store took the other's temp file away: the pin failed.
+Under names of their own, two stores could still take turns between content and tag. The content of one
+revision then stayed under the tag of the other, and with the same size nothing told the reads. A crash between
+the two steps left the same mix.
+
+**Fix.** Each store has a temp file of its own, and content and tag are put in place under a lock. The tag of
+another revision is removed before the content is replaced.
+
+**Verified:** with the shared name the file test fails in 3 of 3 runs. Without the lock the block test fails in
+4 of 10, with it in none of 10.
+
+---
+
+### B382 — A restore on a new computer syncs what the old one left out
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, restoring on an empty profile against a dedicated account (B68)
+**Where:** `crates/pdfs-fuse/src/profile.rs`, `restore_sync_folders` and `resume_save`
+
+**Repro:** `pdfs sync ignore add '*.labbtest'`, then restore the computer's folders on a new one. There
+`pdfs sync ignore check` says of such a file: "Synced: no pattern matches it".
+
+**Cause.** Two gaps. The backup of a computer's settings has held the ignore patterns all along, and
+`RECOVERY.md` lists them under what survives, but no restore read them. And the app and `pdfs` write the
+patterns to `config.json` themselves, so the daemon did not know that they had changed: they reached the
+backup only when a folder or a pin changed later.
+
+**Fix.** Restoring this computer's own backup takes over the patterns of the computer it continues, before
+the first folder is attached. It does so only where no folder is synced yet and the patterns are
+untouched, so it never changes what a computer in use syncs. The daemon remembers which settings the last
+backup held and compares them at its start, when the link is back and on "sync all", which the app and
+`pdfs` ask for after a change. A `config.json` that is there and cannot be read reads as the defaults
+(B223), so nothing is saved until it is readable again: the defaults would replace the patterns in the
+backup. A restore that could not take over the patterns says so in its answer and under Activity.
+
+**Test:** `sim::daemon::tests::a_new_computer_leaves_out_what_the_old_one_left_out`, which fails in 3 of 3
+runs without either half, and `a_new_computer_takes_the_patterns_of_the_one_it_continues`.
+
+---
+
+### B380 — A file renamed as its upload finishes stays under its old name too
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, simulation `one_client_on_a_slow_link` (profile `one-client-wifi`, seed 3), once in
+several hundred runs.
+**Where:** `Drain::retire_create` in `crates/pdfs-vfs/src/drain/create.rs`; `State` in
+`crates/pdfs-vfs/src/tree.rs`.
+
+**Repro:** `sim::daemon::tests::a_file_renamed_and_listed_as_its_create_lands_is_there_once`.
+
+**Cause.** Drive lists a new file before it has answered the create. With the file renamed here meanwhile,
+a listing of its folder has it twice: from Drive by the old name, and from the queue by the new one. The two
+had an inode each. When the answer came, the uid Drive gave was pointed at the inode of the second, and
+nothing led to the first any more. It stayed in the folder under the old name, and since a delete goes by
+the uid, no delete could take it out. A file made under that name later was mistaken for it: deletes and
+renames went to the old file, which was in the trash by then, and the rename was refused for good.
+
+**Fix.** The landing takes the entry the listing made out of the tree, and moves what it held to the one
+that stays (`State::land`).
+
+**What is left.** Between the listing and the answer the file still shows under both names. The names it
+was sent with are known (`pending_op.sent_to`), but another device's file may have the same name, and
+nothing tells the two apart until Drive answers.
+
+**Verified:** without the fix the simulation test fails in 3 of 3 runs, with it 3 of 3 pass. That the seed 3
+run hit this is read from its log: the same node was trashed four times and was found by its name after each.
+### B381 — A settings change can give up while another process saves several
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, `concurrent_changes_to_different_settings_are_all_kept` failed in a full test run on a
+busy disk: "config.json is being changed by another process; try again".
+**Where:** `lock_config` in `crates/pdfs-core/src/config.rs`.
+
+**Cause.** A change waits up to 5 s for the lock on the settings, and asked for it every 10 ms. While another
+process makes one change after the other, the lock is free only for a moment between two of them, and most of
+the questions came while it was taken.
+
+**Fix.** The wait is left to the kernel, which wakes a waiter each time the lock is let go. It is done on a
+thread, so that it can still end after 5 s.
+
+**Verified:** two threads making 100 saves each on a busy disk, five runs each way. The longest wait was
+7.1 s with the questions, over the limit, and 3.0 s with the kernel's wait.
+
+---
+
+### B363 — A rename made while its folder is listed comes undone
+
+**Status:** Fixed
+**Found:** 2026-12-24, by reading the listing after `sim::run::tests::one_client_on_a_good_link` failed
+once with seed 4: a file renamed from `e.md` to `a.txt` was not found as `a.txt`. Drive had the new name
+and the file's row the old one. That this is what happened there is not shown.
+**Where:** `Core::list_children` in `crates/pdfs-fuse/src/listing.rs`; `State::rename_in_place` in
+`crates/pdfs-vfs/src/tree.rs`.
+
+**Repro:** `sim::daemon::tests::a_rename_made_while_its_folder_is_listed_keeps_its_name`.
+
+**Cause.** A rename looks its folder up first, so it usually waits for a listing under way. A rename over
+a folder then lists that folder, to see that it is empty. Meanwhile an event can drop the listing, and
+another program have the folder listed again. That listing read Drive and the queue before the rename was
+in either, and was put in the tree after it: the old name was back, and so was the folder the rename had
+replaced. The queue read on both sides of Drive's answer (B166, B339) does not help, as the rename is
+queued after both reads.
+
+**Fix.** A rename counts as a change to the listing of both its folders, as an event that drops it does
+(B359). A listing on its way is then taken again.
+
+**Verified:** without the fix the old name and the replaced folder are listed again (3 of 3 runs, with the
+fix of B359 in place); with it, only the new name is (6 of 6 runs).
+
+---
+
+### B362 — A change made before the event feed was first read is never seen
+
+**Status:** Fixed
+**Found:** 2026-12-24, while the test for B361 was written: 2 of 6 runs failed before they got to it.
+**Where:** `run_event_sync` in `crates/pdfs-fuse/src/background.rs`.
+
+**Repro:** `sim::daemon::tests::a_change_made_before_the_feed_was_first_read_is_seen`.
+
+**Cause.** Without a stored cursor, on a first start or with a new database, the cursor starts where the
+feed stands when it is asked. A folder listed before that was still taken as complete, and no event
+names what changed in it in between. The gap is the time of one request, or longer when the request
+fails and is tried again. The SDK's entity cache and the mirror folders' saved walks were already
+dropped here for the same reason; the listings were not.
+
+**Fix.** Every listing is dropped once the head of the feed is known, before the cursor is stored. One
+on its way from Drive is taken again (B359): `State::invalidate_all_listings` reaches those too, also
+when the feed reports that it lost its place.
+
+**Verified:** the test fails without the fix, 3 of 3, and passes with it, 8 of 8.
+
+---
+
+### B361 — A stop while remote changes are applied can lose one of them
+
+**Status:** Fixed
+**Found:** 2026-12-24, by reading the event code for what B57 leaves open.
+**Where:** `run_event_sync` in `crates/pdfs-fuse/src/background.rs`; `Changes::acknowledge` in
+`crates/pdfs-vfs/src/changes.rs`.
+
+**Repro:** `sim::daemon::tests::a_change_from_another_device_survives_a_stop_while_a_later_one_is_applied`:
+two folders change on another device, and the service is restarted between the two events.
+
+**Cause.** The cursor was stored after each event, but the listings a batch changes are dropped together
+at its end, so that a burst of events lists a folder once. A stop or a crash in between left the
+cursor past an event whose folder was still marked as listed in the database. After the restart nothing
+named the change again, and a new file stayed out of sight until its folder changed once more.
+
+**Fix.** The cursor is stored once per batch, after its listings are dropped (`Changes::save`). A stop
+before that offers the events again, and applying one twice only drops cached state once more. An event
+that fails still holds the cursor back for the next poll. This is also one database write per batch
+instead of one per event.
+
+**Verified:** the test fails without the fix, 3 of 3, and passes with it, 8 of 8.
+
+---
+
+### B379 — A lookup compares the name with every file of the folder
+
+**Status:** Fixed (2026-12-25)
+**Found:** 2026-12-24, by reading the code for a performance review of the suite.
+**Where:** `lookup` in `crates/pdfs-fuse/src/filesystem.rs`, and the four other places that found a child by
+name: `resolve.rs`, and `headless.rs`, `standalone.rs` and `namespace.rs` in `crates/pdfs-vfs`.
+
+**Repro:** `tree::kids::tests::*`.
+
+**Cause.** A listed folder is a list of inodes, and the names are in the entries. A lookup went through the
+list and compared names until one matched. The kernel looks up every name after a listing, so `ls -l` or a
+file manager in a folder of n files compared about n²/2 names, all under the lock of the tree.
+
+**Fix.** Lookups go through `State::child`. The first one in a folder with 64 children or more builds an
+index from the hash of each name to its inodes. The tree notes every entry it hands out to be changed, and
+the index reads those notes before it answers, so it cannot miss a rename.
+
+**Verified:** debug builds index every folder and compare each answer with the old search, so all tests of
+the tree, the daemon and the simulated mounts check the index too.
+
+---
+
+### B378 — A volume that was closed to us is polled forever
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, comparing the client with the official SDK
+**Where:** `pdfs-fuse/src/background.rs`, `proton-drive-rs` `enumerate_events`
+
+**Cause:** Drive answers the event feed of a volume the account may no longer
+read with HTTP 422 and code 2011 or 2501. The SDK returned that as an ordinary
+error, so the poll loop logged it and tried again every 10 seconds, and the
+handling of `ScopeAccessLost` never ran.
+
+**Fix:** The SDK reports it as `ScopeAccessLost` (0.19). The loop applies it
+once, then asks once an hour.
+
+---
+
+### B377 — An invitee who joins Proton stays invited as external
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, comparing the client with the official SDK
+**Where:** `pdfs-fuse/src/account.rs`, `proton-drive-rs` `convert_external_invitations`
+
+**Repro:** Invite an email address without a Proton account. The person signs up
+with it. They never get access, and `pdfs members` goes on showing them as
+invited without an account.
+
+**Cause:** The share's key can only be encrypted to the invitee once they have
+one, and only a client of the inviter can do that. Drive says in the event feed
+which shares have such invitees. The SDK did not read that part of the answer.
+
+**Fix:** The shares named are stored with the event cursor, and each invitation
+is replaced by one for the Proton account after its signature is checked. One
+that fails is tried again every hour, for a day.
+
+---
+
+### B376 — Read-ahead never grows past two blocks
+
+**Status:** Fixed (2026-12-25)
+**Found:** 2026-12-24, by reading the code for a performance review of the suite.
+**Where:** `Prefetch::window` in `crates/pdfs-vfs/src/reads.rs`.
+
+**Repro:** `reads::prefetch_tests::reads_smaller_than_a_block_ramp_up_too`.
+
+**Cause.** A sequential reader earns a window of 2, 4 and then 8 blocks. The window grew when a read
+began at the block after the last one read, and any other read counted as a seek. A block is 4 MiB and
+the kernel asks for 128 KiB to 1 MiB, so the second read of every block was a "seek" that set the window
+back to nothing. The next block started again at 2. The tests read whole blocks, and so did not show it.
+
+**Fix.** A read inside the blocks the reader has already reached keeps the window and loads nothing. So
+does one in the block before, because reads of one file are served by several threads and can arrive out
+of order. A read that begins in one block and ends in the next goes on too.
+
+A window of 8 is as large as the budget for all read-ahead. Blocks already on their way asked for a second
+permit whenever the window moved on, which left none for the block at its far end. They no longer do.
+
+**Verified:** the test reads five blocks 4 KiB, 128 KiB, 1 MiB and 4 MiB at a time and expects the same
+window for each. On a live account, a 96 MiB file read through the mount took 6.6, 7.2 and 7.4 seconds,
+against 9.1, 10.1 and 10.0 with the client before it. Six files of 32 MiB read at once took about 12
+seconds with either. Both received the same amount of data, and the bytes were right.
+
+---
+
+### B375 — Reading files from the mount ignores the download limit
+
+**Status:** Fixed (2026-12-25)
+**Found:** 2026-12-24, reading the code while the limits were added to the Windows client.
+**Where:** `Reads::read_block` in `crates/pdfs-vfs/src/reads.rs`.
+
+**Repro:** `reads::service_tests::reads_of_an_open_file_keep_to_the_download_limit`.
+
+**Cause.** The limit is charged by registered transfers: whole-file downloads for files kept offline,
+synced folders, photos and shared files. A file opened in the mount is read block by block, and no block
+was ever counted. The user guide and the changelog of the limit both say such reads are included.
+
+**Fix.** Each downloaded block counts, and the next read that needs Drive waits until there is room again.
+It waits before its network timeout starts, so a low limit does not look like a lost connection. Nothing is
+read ahead while the limit is used up. One read waits at most 30 seconds, so reads of open files can go
+over a limit below about 140 KB/s.
+
+**Verified:** the test fails without the count, and without the wait. Without a limit nothing waits.
+On a live account, 24 MiB took 4.3 seconds without a limit and 20.4 seconds at 1 MiB/s.
+
+---
+
+### B374 — An album still shows a photo just taken out of it
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, by the acceptance suite against a live account, in one of its four runs that day:
+"the album still holds 1 photo(s) after the removal".
+**Where:** `refresh_album` and `refresh_albums` in `crates/pdfs-fuse/src/photos/albums.rs`.
+
+**Repro:** `photos::albums::tests::a_photo_taken_out_is_gone_when_the_feed_reports_it_during_the_refresh`.
+
+**Cause.** After a change to an album the daemon reads it again before it answers. What it read is not
+stored when the event feed changed the photos meanwhile, because it could be older than the event. The
+feed reports our own change as well, a moment later, so it could land in just that time. The refresh
+then gave up, and the album kept its old contents until it was opened a second time. The list of albums
+had the same fault: a new album could be missing from it.
+
+**Fix.** Such a refresh starts over, up to three times.
+
+**Verified:** the test fails without the second attempt. The daemon's log of the acceptance run shows
+the refresh giving up between the removal and the wrong answer.
+
+---
+
+### B373 — History opens with its first heading out of sight
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, in the screenshots of the reworked pages.
+**Where:** `paint_activity` in `crates/pdfs-gui/src/app/pages/activity.rs`.
+
+**Repro:** `scripts/screenshots.sh --only conflicts`: the list starts at the first row, "Today" is above it.
+
+**Cause.** GTK keeps the first row at the top edge when rows are put into a list view, and the heading of
+its section is laid out above that edge.
+
+**Fix.** A feed that was at the top is scrolled back there once its rows are measured.
+
+---
+
+### B372 — File thumbnails stay away after a folder is read again
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, in the screenshots of the reworked pages.
+**Where:** `load_browser` in `crates/pdfs-gui/src/app/pages/browser.rs`,
+`crates/pdfs-gui/src/app/widgets/thumbnails.rs`.
+
+**Repro:** Open a folder with pictures while the service reconnects or something in the folder changes.
+The pictures keep their generic icon until the folder is opened again.
+
+**Cause.** Every load cancels the thumbnail requests of the listing before. A reload of the folder on
+screen keeps the rows that did not change, and only a newly bound row asks for its thumbnail.
+
+**Fix.** `show_entries` fills every file list and asks again for the tiles that still show their icon.
+
+---
+
+### B371 — Markers of single photos on the Places map stay empty
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, reading the code for B369.
+**Where:** `flush_thumbs` in `crates/pdfs-gui/src/app/pages/photos.rs`.
+
+**Repro:** Zoom in on the Places map until photos have markers of their own. A photo whose thumbnail no
+other page has loaded keeps a plain disc.
+
+**Cause.** The thumbnail queue drops what no picture on screen waits for, so that a fast scroll does not
+download every row it passes. The map draws its markers itself and waited with a picture that is never
+on screen, so its requests were dropped.
+
+**Fix.** The map's requests are kept in a set of their own, `GalleryState::map_covers`, which the queue
+and the decoder respect. Markers a zoom only passes ask for nothing.
+
+---
+
+### B370 — Places reads the whole library again after every change
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, reported by a user: the map "always keeps rescanning".
+**Where:** `Photos::refresh_timeline` in `crates/pdfs-fuse/src/photos/timeline.rs`, `load_places` in
+`crates/pdfs-gui/src/app/pages/places.rs`.
+
+**Repro:** `a_photo_drive_has_no_answer_for_is_settled` in `crates/pdfs-store/src/db/tests.rs`
+for the photos asked for over and over.
+
+**Cause.** Three things that looked alike:
+
+- A change on Drive marks the photos it touches as stale. Reading those again showed the same progress
+  as the first read of the library, counted over all of it.
+- A photo Drive gave no answer for stayed pending, so every poll started a refresh for it.
+- The page was cleared and built anew for each listing, and it asked for a new one every 2 s while a
+  progress was shown.
+
+**Fix.** Progress is shown only for a library that is read for the first time. An unanswered photo is
+settled until the next change on Drive. The page asks for one listing when the daemon says that
+something changed, and changes only what differs; the map keeps its position.
+
+---
+
+### B369 — Most photos with a location are missing from Places
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, reported by a user: the map "doesn't show everything". Proton Gallery
+had found a location for more than three times as many photos of the same library.
+**Where:** `crates/pdfs-fuse/src/photos/locations.rs`, `crates/pdfs-store/src/db/photo_locations.rs`.
+
+**Repro:** `a_location_read_from_a_file_survives_every_refresh` in `crates/pdfs-store/src/db/tests.rs`.
+
+**Cause.** The location was taken only from the metadata Proton keeps for a photo. It is there only when
+the uploader wrote it, which the web app and older apps do not. Photos taken far from any town were left
+out as well, because the page listed towns.
+
+**Fix.** The location is also read from the photo's own EXIF data, once per photo and content. Locations
+Proton Gallery has read on this computer are taken over; downloading the rest starts only when the user
+asks for it. The map shows every located photo, with or without a town.
+
+---
+
+### B368 — A new file can stay empty when the database is busy for a moment
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, by the acceptance suite against a live account, in one of its runs so far: one file
+of 128 written at once showed no bytes ("wrong sizes in a wide directory").
+**Where:** `Db::open_configured` in `crates/pdfs-store/src/db/mod.rs`.
+
+**Repro:** `db::tests::a_transaction_that_reads_first_waits_for_a_competing_writer`.
+
+**Cause.** The row of the new file was not written: "db write-through failed error=database: database is
+locked". Without a row nothing could say who may write the file, so what was written to it was refused
+when it was closed. The bytes were kept in `staging/`, but the file was uploaded empty.
+
+The transaction began as a reader, as SQLite's do by default, and asked for the write lock at its first
+change. The five-second timeout does not cover that: SQLite refuses at once, since waiting could end in
+a deadlock. The daemon has a single write connection. A read connection takes the write lock too, for a
+moment, when it catches a commit half-way through the WAL index, and that is the only other holder in
+the daemon.
+
+**Fix.** Transactions on the write connection take the lock when they begin, which waits.
+
+**Verified:** the test holds the lock from a second connection. Without the fix it fails with the same
+error, with it it passes. That a read connection held the lock in the acceptance run is read from
+SQLite's code; 25 seconds of reads and writes at once did not hit it.
+
+---
+
+### B367 — A new file whose size was not read back shows a wrong size and cannot be opened offline
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-23, looping the simulation `one_client_on_a_slow_link` (profile
+`one-client-wifi`, seed 7): 1 failure in 6,803 runs. Writing over a file made seconds earlier
+answered `Input/output error`, and the log said "could not settle the size of the base for a write
+open".
+**Where:** `Drain::create_local_node` in `crates/pdfs-vfs/src/drain/create.rs`.
+
+**Repro:**
+`sim::daemon::tests::a_created_file_listed_before_it_is_read_back_opens_for_writing_offline`.
+
+**Cause.** An upload of a new file seals a revision, and the SDK's `upload_file_from` did not say
+which. The id came from reading the file back. When the link went down before that, the file stayed
+in the tree with its size and no revision. The next listing gave it a revision and, being the cheap
+kind, no size. `State::keep_revision_mtime` keeps a known size only for the same revision, which
+nothing here could tell it was, so the size was dropped. With the link down again before
+`Core::upgrade_sizes` had fetched it, `stat` showed the ciphertext size (517 bytes for a file of 5)
+and an open for writing failed.
+
+**Fix.** The upload answers with the revision it sealed (`upload_file_sealed` in the SDK). A create
+that cannot be read back is adopted with that revision and the size it sent
+(`Drain::adopt_as_sent`), so the listing is seen to be of the same content. Drive's own time stamp
+is still read before anything else is sent for the file (B143). A listing that shows another
+revision, from another device, replaces the size as before.
+
+**Verified:** without the fix the simulation test fails in 6 of 6 runs, with the size 517 and the
+`EIO`; with it, it passes in 6 of 6, for a file with content and for an empty one.
+`a_created_file_never_read_back_takes_another_devices_revision` covers the other device. That the
+looped run hit this is read from its log and the code.
+
+---
+
+### B366 — A folder read as an event drops its listing keeps the old one
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, by `sim::daemon::tests::a_daemon_on_the_fake_drive_syncs_both_ways`, once in a run
+of the suite and then in 6 of 668 runs on a loaded machine: a file made on another device never showed.
+**Where:** `Core::list_children` in `crates/pdfs-fuse/src/listing.rs`.
+
+**Repro:** `sim::daemon::tests::a_folder_read_as_an_event_drops_its_listing_is_listed_again`.
+
+**Cause.** An event drops a folder's listing from the tree under the lock, and the lock is let go before
+the database is told (`StateGuard`). A lookup or `readdir` in between found no listing in the tree and
+the folder still marked as listed in the database, so it put the old listing back from there. The mark
+was cleared a moment later, but the tree had its listing and did not ask again. The file stayed missing
+until something else changed in the folder. A program that waits for a file by looking for it again and
+again is the one most likely to hit this.
+
+The same listing could be put back when it was dropped between the read of the database and the lock,
+and offline, when the link came back in between (`Core::relist_offline_listings`).
+
+**Fix.** Before the database is read for a listing, the changes the tree owes it are written
+(`StateGuard::settle`). A listing dropped after that is noted as for B359 (`State::listing_asked`), and
+the one read from the database is taken again.
+
+**Verified:** the simulation test slows down the write that clears the mark. Without the fix it fails in
+3 of 3 runs, with it 3 of 3 pass.
+
+---
+
+### B365 — A file renamed as its create lands can keep its old media type
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, by `standalone::tests::a_renamed_file_gets_the_media_type_of_its_new_name`, which
+failed once in the Windows job of CI: Drive had `a.pdf` as `application/octet-stream`.
+**Where:** `State::media_type_renamed` in `crates/pdfs-vfs/src/tree.rs`.
+
+**Repro:** `tree::tests::a_file_the_tree_does_not_have_yet_gets_its_media_type_from_its_row`.
+
+**Cause.** A landed create gives its row the real uid first, reads the node back from Drive, and only
+then gives the tree that uid. A rename made in between is queued against the real uid, and another
+worker can send it at once. The media type for the new name (B353) was looked up in the tree, which
+did not know the uid yet, so the rename went out without one.
+
+**Fix.** A node the tree does not have is looked up in its row.
+
+**Verified:** the unit test fails without the fix. That this caused the CI failure follows from the
+code; the failure was not replayed.
+
+---
+
+### B364 — A file renamed as its create is adopted can still get its old name back
+
+**Status:** Fixed
+**Found:** 2026-12-24, by `sim::run::tests::one_client_on_a_good_link`, once with seed 4 and once with
+seed 7: a file just renamed was not found under its new name. Drive had the new name and the file's row
+the old one. In both, the rename had landed before the create was done being adopted.
+**Where:** `Drain::adopt_real_uid` in `crates/pdfs-vfs/src/drain/create.rs`.
+
+**Repro:** `standalone::tests::a_rename_made_as_a_create_is_adopted_keeps_its_name`.
+
+**Cause.** Adoption asks for a queued rename, and then notes where the tree has the node, so that a rename
+made while Drive answers is seen as a changed place (B309). A rename queues its op and moves the node under
+the tree's lock. One made between the two steps was not queued yet for the first, and the second, waiting
+for that lock, noted the new name. If the rename landed before Drive's answer was taken in, no op was left
+and the place had not changed. The answer's old name was put back in the tree and in the file's row, and
+the file was not found under the name Drive had.
+
+**Fix.** The place is noted first and the queue asked after it, as the adoption of an upload already does
+(B172). A rename is then either queued by the time the queue is asked, or changes the place later.
+
+**Verified:** the test makes the rename between the two steps and lets it land while the answer is held.
+It fails without the fix and passes with it, 20 of 20. That this was the cause of the two failures fits
+their logs, but was not replayed.
+
+---
+
+### B360 — A file cannot be kept offline while its upload waits
+
+**Status:** Fixed
+**Found:** 2026-12-24, by reading the pin code; the simulation tests confirmed it.
+**Where:** `Core::pin` in `crates/pdfs-fuse/src/pins.rs`.
+
+**Repro:** `sim::daemon::tests::a_new_file_pinned_before_its_upload_is_kept_offline` and
+`sim::daemon::tests::an_edited_file_pinned_before_its_upload_keeps_the_edit`: pause syncing, write the
+file, and pin it.
+
+**Cause.** `Core::pin` downloads a file before it records the pin. For a new file it asked Drive for the
+stand-in uid, which Drive does not know, so the pin failed with "file not found". For an edited file it
+downloaded the revision the edit replaces. `kept_file` tells the keeper and folder pins to leave a
+queued file to the drain, but a pin on the file itself took its `None` for an unknown size and went on.
+
+**Fix.** A file whose upload is queued is pinned without a download. The landed upload stays in the
+cache as the file's content, as it does for every pinned file, and `finish_create` moves the pin to the
+uid Drive gives the file. A pin recorded just after that is moved by `Core::pin_queued`.
+
+**Verified:** without the fix the new file's pin fails, and the edited file's pin starts a download;
+with it both are kept offline once the upload lands.
+
+---
+
+### B359 — A change made while a folder is listed is missed
+
+**Status:** Fixed
+**Found:** 2026-12-24, by `sim::run::tests::three_clients_one_writer_each` in CI, once with seed 1 and not
+again in 22 replays: a client never showed another client's whole folder. The code is older.
+**Where:** `Core::list_children` in `crates/pdfs-fuse/src/listing.rs`.
+
+**Repro:** `sim::daemon::tests::a_change_made_while_a_folder_is_listed_is_not_missed`.
+
+**Cause.** An event for a folder drops its cached listing, and the next access asks Drive again. When the
+folder was being listed at that moment, there was nothing cached to drop. The answer on its way could be
+older than the change, and was put in after the event. It was recorded as complete, so a file made on
+another device stayed missing, also after a restart, until something else changed in that folder. The
+longer a listing takes, the wider the window: a large folder over a slow link takes seconds. Shared
+folders were not affected; their listings are checked against a generation (B327).
+
+**Fix.** The tree notes when a listing is dropped while one is on its way (`State::listing_asked`), and
+such an answer is taken again. After four attempts it is taken as it is: a folder that changes without
+pause has to be listed too, and its next change drops the listing again.
+
+**Verified:** the simulation test holds a listing back while another device makes a file. Without the fix
+the file is missing; with it, it is there.
+
+---
+
+### B358 — A file renamed onto one that was just renamed itself gets a conflict name
+
+**Status:** Fixed
+**Found:** 2026-12-24, by `sim::run::tests::one_client_on_a_good_link`, once with seed 5 and not again in
+26 replays.
+**Where:** `Db::replace_ops_with_trash` and `Db::has_pending_trash_named` in
+`crates/pdfs-store/src/db/ops.rs`.
+
+**Repro:** `sim::daemon::tests::a_file_renamed_onto_one_whose_own_rename_is_landing_is_not_a_conflict`.
+
+**Cause.** `old` is renamed to `c.txt`, and another file is renamed onto `c.txt` at once. The trash of
+`old` takes the place of its queued rename, and since B318 it holds the name `old` had before, because
+the rename may never have been sent. Here it was already on the wire. Once it landed, `old` was `c.txt`
+on Drive. The second rename found the name taken, saw no trash of ours that held it, and landed as
+`c (sync-conflict …).txt`. Nothing was lost, but the file was missing under its name.
+
+**Fix.** The trash also records where the rename was going (`pending_op.sent_to`) and holds that name
+too. A rename or create that finds it taken waits for the trash, and is woken when the trash lands. If
+the rename never landed, the name is free and nothing waits.
+
+**Verified:** the simulation test holds the calls in this order. Without the fix the second file lands
+under a conflict name; with it, as `c.txt`.
+
+---
+
+### B357 — A new file that is written slowly is uploaded twice
+
+**Status:** Fixed
+**Found:** 2026-12-24, by the acceptance case "perf: 50 small files" on the code for
+4.5.0: 346 and 319 calls to Drive against a budget of 240. 4.4.3 does it too.
+**Where:** `Drain::queue_local_node_authorized` in `crates/pdfs-vfs/src/drain/enqueue.rs`.
+
+**Repro:** `sim::daemon::tests::a_new_file_still_being_written_is_sent_once`.
+
+**Cause.** The bytes of a new file ride on its create, which is why queueing the create does not wake
+the drain. It was due at once all the same. A worker that was busy with other files took it as soon as
+it was free, while the program still wrote the file. Drive got the file empty, and then its bytes as a
+second revision. Nothing was lost, but each such file took nearly twice the requests, and Drive kept
+an empty first version of it. With slow local writes this happened to 46 of 50 files.
+
+**Fix.** The create of a new file is due five seconds after it is queued (`CREATE_OPEN_GRACE`). Closing
+the file makes it due at once, with bytes (`Db::attach_blob_to_create`) or without
+(`Db::create_due_now`). A file that stays open for longer is still made on Drive before it is closed.
+
+**Verified:** the simulation test keeps a file open while a worker is busy. Without the grace Drive has
+the empty file; with it, the file is made once, with its bytes. On 2026-12-24 the acceptance case passed
+in all five places it ran in, in a full run on two accounts.
+---
+
+### B356 — A request for a new file fails as its create lands
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, `pinning_a_file_in_an_on_demand_folder_keeps_that_folders_copy` failed once in
+a run of the simulation suite.
+**Where:** `Core::resolve` in `crates/pdfs-fuse/src/resolve.rs`.
+
+**Repro:** `sim::daemon::tests::a_request_for_a_new_file_as_its_create_lands_finds_it`.
+
+**Cause.** When a create lands, the database has the uid Drive gave the file a moment before the tree
+does, and the create is out of the queue by then. A request by path took the stand-in uid from the
+tree and sent it to Drive, which knows no such file. Pinning the file failed with "file not found".
+Every request by path goes through `Core::resolve`: rename, move, share and revisions too.
+
+**Fix.** A path that resolves to a stand-in whose row already has the real uid waits for the tree to
+have it, as a trash does (`LandingCreates::wait_for`), and is resolved again.
+
+**Verified:** without the fix the simulation test fails in 3 of 3 runs, with it 5 of 5 pass. It pins
+the file; the other requests have no test of their own.
+---
+
+### B355 — A new file deleted as its create lands comes back
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, simulation `one_client_on_a_slow_link` (profile `one-client-wifi`, seed 3).
+**Where:** `Drain::adopt_real_uid` in `crates/pdfs-vfs/src/drain/create.rs`.
+
+**Repro:** `sim::daemon::tests::a_new_file_deleted_while_it_is_read_back_stays_deleted`.
+
+**Cause.** After a create lands, the drain reads the node back and writes its row. A file deleted
+while Drive answered was no longer in the tree, and its row was written all the same, under the name
+the create was sent with. The next listing of the folder from the database showed the deleted file.
+
+In the simulation a new `y/c.bin` got the same name as such a file. The delete of `y/c.bin` and the
+rename of the next one both took the old node. The deleted file stayed on Drive, and the rename was
+refused for good: "is in Proton Drive Trash. Restore it before retrying this move."
+
+**Fix.** The row is not written for a node this mount has deleted (`WriteState::hidden`). A rename
+that replaces a file now marks it before it takes it out of the tree, as a delete does.
+
+**Verified:** without the fix the simulation test fails in 3 of 3 runs, with it 5 of 5 pass. That
+the seed 3 run hit this is read from its log and its database: the row of the trashed node had the
+name of its create. The run fails too rarely to show it gone.
+---
+
+### B354 — A mirror pass takes its own upload for another computer's edit
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, reading which results of the SDK's uploads the client drops.
+**Where:** `landed_as_sent` in `crates/pdfs-sync/src/mirror/apply.rs`.
+
+**Repro:** `sim::daemon::tests::a_mirror_edit_read_back_one_revision_behind_is_not_kept_as_a_conflict`.
+
+**Cause.** The read after an upload tells whether another computer changed the file right after it
+(B250). It compared digests, and the id of the revision the upload sealed was dropped:
+
+- Drive can answer with the revision before for a moment (B334, B340). That was taken for another
+  computer's edit, and nothing was recorded. A file edited again before the next pass was then in
+  conflict with this computer's own upload.
+- Another computer's revision without a digest was recorded as synced, and would not arrive.
+- Drive does not list a new file at once. Its row then had no revision id, and the next pass read
+  every new file in full to get one, one key unlock each.
+
+**Fix.** The upload of a new file returns the sealed revision too, and the read-back compares ids.
+The revision that was replaced, or no answer, means that Drive is behind: what was sent is recorded,
+with the sealed id. A third revision with other bytes, or without a digest, is another computer's.
+An edit whose row has no revision id is uploaded over the revision its check just read.
+
+**Verified:** without the fix the simulation test fails in 3 of 3 runs, with it 4 of 4 pass. In
+`a_mirror_pass_reports_where_its_time_went` the pass after three new files read three nodes in full,
+and now reads none. The case without a digest, and the row without an id, have no test of their own.
+---
+
+### B353 — A renamed file keeps the media type of its old name on Drive
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-24, reading which options of the SDK's rename the client uses.
+**Where:** `Core::rename_remote` and `Core::move_rename_remote` in `crates/pdfs-fuse/src/remote.rs`,
+`DriveHost::rename_remote` in `crates/pdfs-vfs/src/standalone.rs`, `media_type_for` in
+`crates/pdfs-drive/src/lib.rs`.
+
+**Repro:** `sim::daemon::tests::a_renamed_file_gets_the_media_type_of_its_new_name`.
+
+**Cause.** Drive keeps a media type beside the name, and the client never sent one with a rename. A
+file saved as `report.new` and renamed to `report.pdf` stayed `application/octet-stream`. The SDK
+also asks for the current type with every rename of a file, and sends `null` without one.
+
+`media_type_for` knew twelve extensions. Videos, office documents, archives and most images were
+uploaded as `application/octet-stream` too.
+
+**Fix.** A rename, and a move that renames, sends the type of the new extension. An extension that
+says nothing keeps the type the file has, and a Proton Docs document keeps its own. The tree changes
+the type with the name, so the next rename starts from the right one. Types come from `mime_guess`,
+which reqwest already brings in. `.ts` stays without a type: the table has it as video, and it is
+mostly TypeScript.
+
+**Not covered:** files already on Drive keep their type until they are renamed.
+
+**Verified:** without the fix the simulation test fails in 2 of 2 runs, on the first rename. How
+Drive itself takes the `null` was not checked.
+---
+
+### B352 — An edit saved on another device just before an upload is replaced by it
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-23, repeating the simulation
+`attached_my_files_views_preserve_concurrent_edits`: in 1 of 145 runs a mirror folder and My files
+sent an edit of the same file within milliseconds. One replaced the other, and no conflict copy was
+made.
+**Where:** `Drain::drain_revision` in `crates/pdfs-vfs/src/drain/revision.rs`.
+
+**Repro:** `sim::daemon::tests::an_upload_does_not_replace_a_revision_made_after_its_check`.
+
+**Cause.** A queued write first reads the file on Drive, to see that nothing changed since the
+revision it is based on. The upload that followed was a revision of whatever Drive had by then.
+Between the two, gaps are filled from Drive and a thumbnail is rendered. An edit another device, or
+a mirror of the same folder, saved in that time was replaced, and stayed only in the version history.
+B249 was the same fault in mirror folders.
+
+**Fix.** The upload goes only over the revision the check saw (`upload_new_revision_over`), which
+costs no request. When the file has changed, nothing is sent. The write is tried again soon, and the
+check then keeps it as a conflict copy. The simulated Drive now refuses a revision over one that is
+no longer the file's, also when it changed after the upload's own read.
+
+A small file goes to Drive in one request. When Drive does not take it that way, the SDK sends it in
+blocks. In proton-sdk 0.18.0 that second way read the file's revision again and replaced whatever it
+found. proton-sdk 0.18.1 checks the expected revision there too, and tests it in the SDK.
+
+**Not covered:** a write with no recorded base is sent as before.
+
+**Verified:** without the fix the simulation test fails in 3 of 3 runs, with the other device's edit
+gone from the file; with it, it passes in 4 of 4.
+
+---
+
+### B351 — An open file reads as damaged when it is replaced just as its create lands
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-23, by the acceptance case "rename patterns" on My files: 1 failure in 3 runs.
+`pread` through a handle opened before the replace returned 0 bytes instead of 12.
+**Where:** `Drain::withdraw_queued_ops` in `crates/pdfs-vfs/src/drain/enqueue.rs`, `Drain::drain_trash`
+in `crates/pdfs-vfs/src/drain/trash.rs`.
+
+**Repro:** `sim::daemon::tests::a_file_replaced_as_its_create_lands_still_reads_through_an_open_handle`.
+
+**Cause.** When a create lands while a newer write is queued, `retire_create` moves the queued write
+and the row from the stand-in uid to the uid Drive gave the file, and only then renames the node in
+the tree. A rename over the file in between lost the bytes in two ways:
+
+1. It knew the file by the stand-in. It dropped the queued ops, looked for the bytes to keep under the
+   stand-in, found none, and removed them.
+2. It queued the old file's trash under the real uid, and another worker sent it before the tree had
+   that uid. The trash found no open file under it, so it dropped the bytes, and it deleted the row, by
+   which a read gets from the stand-in to the real uid. Such a read answers as an empty file.
+
+The open handle was left with what the create had sent, an empty file, or `EIO`. The new file itself
+was not affected.
+
+**Fix.** `withdraw_queued_ops` also looks under the uid the create landed with. The trash of a file
+whose create is landing waits until the tree has the uid (`DrainState::landing_creates`), which takes
+milliseconds, and a read that finds no row any more asks the tree. With `local_first` off,
+`remove_replaced` keeps the bytes of a file that was open under its stand-in. An `unlink` of an open file goes through the same functions.
+
+**Verified:** the simulation test holds the landing until the trash could have gone. It fails in 20 of
+20 runs with only the first part of the fix, and passes in 85 of 85 with both, eight at a time. That
+the acceptance run hit this is read from its log and the code.
+
+---
+
+### B350 — A folder can read as empty for a moment, and a rename can replace it with its files
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-23, looping the simulation `one_client_on_a_slow_link` (profile
+`one-client-wifi`, seed 7): 1 failure in 6,803 runs. The client made a second `c.bin` in a folder
+that had one. The next rename of `c.bin` took the old file, so `z/b.txt` got the wrong bytes on
+Drive, and the new file was left as `c.bin`.
+**Where:** every reader of a folder's listing after `Core::ensure_children`: `serve_lookup`,
+`serve_opendir` and `serve_readdir` in `crates/pdfs-fuse/src/filesystem.rs`, `Core::lookup_child`,
+`Core::list_dir`, `Core::ensure_remote_folder`, `Core::pin_subtree_files`, and
+`Namespace::authorize_replace` in `crates/pdfs-vfs/src/namespace.rs`.
+
+**Repro:** `sim::daemon::tests::a_folder_whose_listing_is_dropped_under_a_request_keeps_its_files`,
+which refreshes a folder over and over while it is looked up, listed and renamed over.
+
+**Cause.** `ensure_children` makes a listing resident and lets go of the lock, and its caller takes
+the lock again to read it. An event or a refresh that dropped the listing in between left nothing
+to read, and "unknown" was read as "empty". A lookup answered `ENOENT` for a file that is there,
+after which an open with `O_CREAT` made a second one. `readdir` and `pdfs ls` showed an empty
+folder. A rename over a folder took it for empty and replaced it, with the files in it going to the
+trash.
+
+**Fix.** `Core::listed` lists the folder and reads the listing in one step, and lists it again when
+it was dropped before it was read. On the dispatch loop, which must not wait for Drive, that second
+listing is left to a worker. The check that a folder is empty, for a rename over it and for
+`rmdir`, does the same (`Namespace::is_empty_folder`).
+
+**Verified:** without the fix the simulation test fails in 5 of 5 runs, on the lookup, `readdir`,
+`pdfs ls` and the replaced folder alike; with it, it passes in 10 of 10. The unit test
+`a_folder_whose_listing_was_dropped_is_not_replaced_as_empty` covers the rename alone. That the
+looped run hit this is read from its log and the code; the loop is too rare a failure to show it
+gone.
+
+---
+
+### B349 — A deleted file stays on Drive when the request to trash it is lost
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-23, looping the simulation `one_client_on_a_slow_link` (profile
+`one-client-wifi`, seed 7) on 4.4.3: 4 failures in 6,810 runs, each `no loss` with one deleted file
+`only in Drive`. In each log the file's trash got no answer at least once, and then logged
+`withdrawn create never landed; trash op satisfied`.
+**Where:** `Drain::drain_trash` in `crates/pdfs-vfs/src/drain/trash.rs`
+
+**Repro:** `sim::daemon::tests::a_withdrawn_create_whose_trash_was_lost_is_trashed_again`. Drive
+makes a file and its answer is lost, the file is deleted, and the first request to trash it never
+reaches Drive.
+
+**Cause.** The trash of a withdrawn create names only the create's stand-in, and each attempt looks
+for the node the create may have made (B151). An attempt that found it hid the node (B303) and then
+asked Drive to trash it. When that request was lost, the next attempt looked again, and
+`withdrawn_twin_in` passes over hidden nodes, since they are ones this mount trashed (B193). It
+found nothing, and the hidden node counts as known for the name check of B315, so the trash was
+taken for done.
+
+**Fix.** Once the node is found, the queued trash is pointed at it, with the folder and name it has
+on Drive (`Db::point_trash_at`), before the node is hidden and the request goes out. A retry is then
+an ordinary trash of that node, also after a restart, as when a create's own answer names the node
+(B129).
+
+**Verified:** the simulation test fails without the fix and passes with it. Looping the same
+simulation for the same four hours with the fix gave no such failure in 6,803 runs; in 264 of them
+such a trash got no answer and was sent again. Two of those runs failed for other reasons.
+
+---
+
+### B348 — gnome-keyring crashed and asked for the password again while many pdfs commands ran
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-20, during 4.4.3 acceptance runs: the desktop asked to unlock the keyring in
+the middle of a run. The journal showed five gnome-keyring 51.1 aborts in two days, each during an
+acceptance run: `plain_negotiate: assertion 'session' failed` (once `aes_negotiate`), then
+`g_variant_new: expected GVariant of type 'v' but received value has type '(null)'` and SIGABRT.
+**Where:** `unlock_within` in proton-auth-rs (`crates/proton-auth-rs/src/secret_service.rs`),
+which every keyring call of `pdfs_core::auth` goes through.
+
+**Repro:** Under `dbus-run-session` with a throwaway gnome-keyring, keep it busy with searches and
+send `OpenSession` from clients that close their connection without waiting for the reply. The
+keyring aborts with the same messages. The desktop then has a new gnome-keyring with every keyring
+locked, and the next program that needs a secret shows the unlock prompt.
+
+**Cause.** gnome-keyring looks up the caller of `OpenSession` among its connected clients. A
+client that has already left is not found, no session is made, and the reply is built from a NULL
+value, which aborts the daemon. That is a gnome-keyring bug, also on its main branch. pdfs made it
+likely: before each keyring call, `unlock_within` opened a new connection with a `plain` session,
+whose calls dbus-secret-service gives up after 2 seconds. The acceptance suite runs many short
+`pdfs` commands and two daemons, each reading the keyring, and kills commands that take too long.
+
+**Fix.** Searching, reading the `default` alias and unlocking need no session. proton-auth-rs
+0.6.1 does all of it on the bus directly, with 25 seconds per call, so the unlock opens no session
+at all. The store's own session is opened once per process, as before.
+
+**Verified:** against a throwaway gnome-keyring with `dbus-monitor` on the bus, the unlock sends
+only `SearchItems`, `ReadAlias` and `Unlock`, answers at once when the keyring is open, and gives
+up after its timeout when nobody answers the prompt. Not yet confirmed over a full acceptance run.
+
+---
+
+### B347 — A large photos library kept the daemon at full CPU on a slow machine
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-20, by cm-01 ([#347](https://github.com/narrrl/proton-drive-linux/issues/347)):
+pdfs 4.3.1 on a ThinkPad T480s ran at 100% CPU for more than a day, logging `background timeline
+refresh failed error=read photo metadata: proton api error RequestTimeout (http 408): no answer
+within 20s` every 20 seconds.
+**Where:** `Photos::refresh_timeline` and `spawn_timeline_refresh` in
+`crates/pdfs-fuse/src/photos/timeline.rs`; the event loop in `crates/pdfs-fuse/src/background.rs`
+
+**Repro:** A photos library whose metadata is not read yet, on a CPU where reading the metadata
+of 150 photos takes longer than 20 seconds.
+
+**Cause.** The timeline refresh reads photo metadata 150 photos at a time. Each request unlocks
+every photo's keys and name, and it had the 20-second limit of an interactive call. On a slow CPU
+a full chunk never finished in time. The refresh failed, and the event loop started it again at
+the next poll, on the same 150 photos. The work was thrown away each time and never saved, so the
+daemon stayed at full CPU without making progress.
+
+**Fix.** A metadata request has the 60-second limit of a batch call. When one runs out of time,
+the refresh halves the chunk, down to 10 photos, and asks again; a chunk that comes back quickly
+doubles it again. The chunk size is kept for later refreshes. When a background refresh fails
+anyway, the event loop waits 30 seconds before the next one, doubling to at most 30 minutes.
+
+**Verified:** unit tests `only_our_own_limit_counts_as_no_answer` and
+`failed_timeline_refreshes_back_off_to_half_an_hour`. Not yet confirmed by the reporter.
+
+---
+
+### B346 — An edit of a Proton Docs document in a mirror folder is refused on every pass
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-16, by André J while reviewing #299
+([#305](https://github.com/narrrl/proton-drive-linux/issues/305)).
+**Where:** `MirrorEngine` planning in `crates/pdfs-sync/src/mirror.rs`; `RemoteItem` in
+`crates/pdfs-sync/src/model.rs`
+
+**Repro:** Mirror a folder that holds a Proton Docs document. Its link file appears as
+`notes.protondoc`. Write something else into that file.
+
+**Cause.** The planner saw a local edit of a file and planned a new revision of it. Drive refuses a
+revision of file bytes over a document, so the upload failed on every pass, and after five failures
+the folder reported it as blocked. Nothing ever settled it.
+
+**Fix.** The walk records which remote files are documents, and a saved walk keeps that (schema 53).
+The planner keeps a local edit of a document as a conflict copy and puts the document's link back,
+as for any other conflict. The edit is kept, and the folder matches Drive again.
+
+**Verified:** the simulation test `a_mirror_edit_of_a_proton_document_is_kept_as_a_conflict_copy`,
+which fails without the fix.
+
+---
+
+### B345 — A create gives up on a queued rename that is only slow, and lands as a conflict copy
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-16, by André J in the simulation runs: `one_client_on_a_slow_link` seed 12
+failed 3 of 69 runs, `one_client_on_a_flaky_link` seed 16 failed 2 of 55
+([#298](https://github.com/narrrl/proton-drive-linux/issues/298)).
+**Where:** `Drain::name_is_held` in `crates/pdfs-vfs/src/drain.rs`
+
+**Repro:** Rename `c.bin` while a revision upload of it is queued, and make a new `c.bin`. Lose
+one answer to the revision upload, so it backs off.
+
+**Cause.** B138 made an op wait for a queued rename to free the name it wants, but only for
+`NAME_HOLD_ATTEMPTS` (4) attempts, so that two files swapping names do not wait for each other
+forever. The rename here was queued behind the upload that was backing off, so the new file used up
+its four attempts and landed as `c (sync-conflict …).bin`, 0.36 s before the rename freed the name.
+
+**Fix.** Past the four attempts, an op still waits for a queued rename that is not itself waiting
+for a name, up to `NAME_HOLD_PATIENCE` (30) attempts, about a minute. Only renames that wait for a
+name can be in a cycle, and those still end after four attempts. The rename's landing wakes the
+waiting op at once.
+
+**Verified:** the unit test `a_rename_waiting_for_a_name_itself_does_not_hold_one_past_the_short_wait`.
+
+---
+
+### B344 — A daemon started while gnome-keyring restarted could wait forever
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-19, acceptance run 7 on 4be48f9: gnome-keyring crashed (SIGABRT, `assertion
+'client' failed`) during the durability restart. The new daemon logged nothing at all, and the run
+stopped early when it never came back.
+**Where:** `KeyringStore` in proton-auth-rs; `with_keyring` in `crates/pdfs-core/src/auth.rs`
+
+**Repro:** Make gnome-keyring restart, so it comes back with the login keyring locked, as a daemon
+starts and reads its session.
+
+**Cause.** B341 bounded the unlock prompt that `KeyringStore` shows itself before a call. While
+gnome-keyring was restarting, that unlock failed for another reason, which was logged at debug
+level only, and the call went on to the store. By then the item was locked, so the store showed its
+own unlock prompt, and dbus-secret-service waits a year for that one. The daemon read its session
+before it logged anything, and sat there.
+
+**Fix.** proton-auth-rs 0.4.0 runs every keyring call on its own thread when a prompt timeout is
+set. A call that has not answered after the timeout and 15 s more fails as locked, and the
+connection is dropped. The daemon then waits for the keyring as B341 set up: it says the keyring is
+locked and asks again later.
+
+**Verified:** proton-auth-rs `a_call_the_keyring_does_not_answer_in_time_fails_as_locked` and
+`a_call_answered_in_time_goes_through`. A daemon started by hand against the locked keyring warned
+after 60 s and kept waiting.
+
+---
+
+### B343 — A file deleted as its upload lands can be listed again
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-19, in acceptance run 6 on the integration of #328 and #331, in an on-demand
+sync folder: the B48 case listed `moved in.txt` again after it was unlinked and the folder was
+refreshed, and in the other folder `rm -rf` of the wide directory failed with `Directory not
+empty`.
+**Where:** `Listings::fetch` in `crates/pdfs-vfs/src/listings.rs`; `Db::queued_trashes_in` in
+`crates/pdfs-store/src/db/ops.rs`
+
+**Repro:** Create a file and delete it while its create is on the wire, then list its folder
+before the create's answer arrives.
+
+**Cause.** A create that a delete withdrew after it was sent may already have made its node on
+Drive. The drain hides that node and trashes it once the create's answer lands (B129, B303). A
+listing taken after Drive made the node and before the answer arrived had it under a uid nothing
+here knew, and laid nothing over it: the queue held only the trash, under the create's stand-in
+uid. The deleted file was listed again until the trash landed, so `rm -rf` found the folder not
+empty.
+
+**Fix.** A listing of an own folder leaves out every node a queued trash takes by uid, and a node
+nothing here knows under a name a withdrawn create holds in the folder, under its name now or one
+it was sent with. The queue is read before the hidden set, so the node is covered from the moment
+it is deleted until its trash is retired.
+
+**Verified:** `pdfs-vfs` `a_withdrawn_create_drive_already_made_is_not_listed` and
+`a_node_a_queued_trash_takes_is_not_listed`, both failing without the fix.
+
+---
+
+### B342 — A file renamed while its create is sent takes its old name back when it lands
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-19, looping the simulation `one_client_on_a_slow_link` (profile
+`one-client-wifi`, seed 7) with B337 to B339 fixed. One run in about 1,000 failed: `unlink
+z/y/b.txt` answered `Permission denied`. A debug line in `upsert_node_tx` showed the row of the
+file written as `b.txt` while a rename to `d` was queued, from `Db::finish_create`.
+**Where:** `adopt_placeholder_row_tx` in `crates/pdfs-store/src/db/nodes.rs`
+
+**Repro:** Create `b.txt`, and while its create is on the wire, rename it to `d`. Drive lists the
+folder before the create's answer comes back, with the new file as `b.txt`. When the create is
+retired, the file is listed as `b.txt` again, and `d` is gone.
+
+**Cause.** A rename of a file whose create is still queued only rewrites the create (B142). When
+the create was already sent, `Db::finish_create` queues a rename to the new name, and
+`adopt_placeholder_row_tx` hands the placeholder's row to the uid Drive gave the file. A listing
+taken before the create's answer had already stored that uid, as Drive had it: under the name it
+was sent with. `adopt_placeholder_row_tx` keeps that row's node, as newer than the placeholder's,
+name and parent included. The row then had the old name while the rename to the new one was
+queued, and a folder lists a node a rename put there as its row has it (B164). In the run that
+found it, a new `b.txt` was written into the landed file, its later rename and trash were sent
+against a node already in Drive's trash, and the unlink of the new `b.txt` was refused.
+
+**Fix.** `adopt_placeholder_row_tx` still keeps the listed node, but gives it the parent and name
+of the newest rename queued on the row: the listing was taken before that rename reached Drive.
+
+**Verified:** `db::tests::a_create_renamed_on_the_wire_and_listed_first_keeps_its_new_name`
+renames a file whose create was claimed, stores Drive's listing of it under the sent name, and
+retires the create. Without the fix the row is `b.txt` while the rename to `d` is queued (3 of 3
+runs); with it, `d` (3 of 3 runs).
+
+---
+
+### B341 — A locked keyring left the daemon waiting forever to start or to exit
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-19, in the durability case of an acceptance run: the daemon was stopped and
+never exited, and the restart timed out after 3 minutes.
+**Where:** `keyring()` in `crates/pdfs-core/src/auth.rs`; `KeyringStore` in proton-auth-rs
+
+**Repro:** Lock the login keyring (or let gnome-keyring restart without the login password), then
+start the daemon, or stop one that has a session to save.
+
+**Cause.** gnome-keyring crashed (SIGABRT, `gkd_secret_service_get_pkcs11_session: assertion
+'client' failed`) while the stopping daemon saved its session. The keyring store saw the platform
+failure and reconnected (B285), and the restarted gnome-keyring had the login collection locked.
+The retried call asked the store, which showed the unlock prompt and waited for an answer for as
+long as the process ran. Nobody answered, so the daemon never exited. A daemon started then hung
+the same way reading its session, before it logged anything.
+
+**Fix.** proton-auth-rs 0.3.1 adds `KeyringStore::prompt_timeout`: a locked item, or the default
+collection, is unlocked first with a prompt that gives up after the timeout, and the call then
+fails as locked (`NoStorageAccess`) without asking the store. The daemon, the app and the CLI wait
+60 s, long enough to type the password. A daemon that cannot read its session at start waits and
+asks again, from 5 s up to every 2 minutes, where it used to exit. Tokens it could not save on the
+way out are kept in the kernel keyring (B61).
+
+**Verified:** unit tests in proton-auth-rs over the mock store: an unanswered unlock fails the
+call without connecting, and a reconnect unlocks again before it retries.
+`pdfs-daemon` `a_locked_keyring_is_waited_on_and_asked_less_often`.
+
+---
+
+### B340 — An upload read back while Drive still shows the revision before keeps the old size
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-19, running the full sim suite on 1dc7432: B334's
+`a_refresh_right_after_an_upload_keeps_the_revision_it_sealed` failed with `[("f.bin", 5)]` in
+place of `[("f.bin", 18)]`. It failed in 7 of 88 runs on a loaded machine, on `main` and with
+#325 and #326.
+**Where:** `Drain::refresh_after_upload` in `crates/pdfs-vfs/src/drain/revision.rs`;
+`DriveApi::upload_new_revision_from_dyn` in `crates/pdfs-drive/src/lib.rs`
+
+**Repro:**
+`sim::daemon::tests::an_upload_read_back_before_drive_shows_its_revision_keeps_the_new_size`.
+Drive answers the two reads after a file's second revision with the first. Before the fix the
+folder listed the file at 5 bytes, the first revision's size, in place of 18.
+
+**Cause.** After an upload the drain reads the file back and takes the answer for the revision it
+sealed: the tree, the cached content's stamp and B334's sealed note all come from it. Drive can
+answer that read with the revision before, as it does a listing half a second after a commit
+(B334). The drain could not tell: `upload_new_revision_from` dropped the revision id the SDK's
+`upload_new_revision_sealed` returns. The note then said the sealed revision was the one it
+replaced, so a listing still at that revision kept the old size. B334's test hit it when its
+`pending()` check returned while the read-back was still on the wire, and the read-back took one
+of the reads it set to answer behind.
+
+**Fix.**
+- `upload_new_revision_from` returns the `SealedUpload`, with the id Drive gave the revision.
+- The read-back asks again every 0.5 s, for up to 10 s, while Drive answers with another
+  revision. An answer still behind after that is handled like one that never came: the bytes
+  are noted as sealed and unread (B320), and the tree keeps its stamp.
+- B334's test waits for `drained()`, so its reads are answered behind only after the read-back.
+
+**Verified:** the new test fails 3 of 3 runs without the fix and passes 3 of 3 with it. B334's
+test passed 36 of 36 runs, three at a time, where it failed 1 of 36 before.
+
+---
+
+### B339 — A file moved out of a folder as the folder is listed comes back to it
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-18, looping the simulation `one_client_on_a_slow_link` (profile
+`one-client-wifi`, seed 7). One run in about 2,600 failed with `truncate z/b.txt` answering
+`ENOENT` a few seconds after `rename c.bin -> z/b.txt` succeeded. A debug line showed the listing
+of the old folder moving the node back, under its old name.
+**Where:** `Listings::fetch` in `crates/pdfs-vfs/src/listings.rs`
+
+**Repro:** Move a file into a folder that is not on Drive yet, so the move waits in the queue.
+The old folder is listed, and the move lands while Drive's answer is on the wire.
+
+**Cause.** A listing of a folder of the account lays the queue over Drive's answer (B132): files
+queued into the folder are added, and files queued away from it are taken out. It reads the queue
+before Drive is asked as well as after, so a create that lands meanwhile is kept (B166), but it
+only took out what was still queued away after Drive answered. A move that landed in between had
+left the queue by then, while Drive's answer was from before it landed and still had the file in
+the old folder. The tree took the listing and put the file back there, under its old name. The
+new path was not found, and the old one was back.
+
+**Fix.** A file queued away from the folder when Drive was asked, and no longer queued after, is
+taken out of the answer too if the database has it in another folder now. One moved back in the
+meantime is in this folder in the database, and is listed.
+
+**Verified:** `sim::daemon::tests::a_listing_taken_before_a_move_away_lands_leaves_the_file_moved`
+moves `f.txt` into a folder whose create is held, holds Drive's answer to the root's listing, and
+lets the move land before the answer goes on. Without the fix the root has `f.txt` again (3 of 3
+runs); with it, the file is only in `z` (3 of 3 runs).
+
+---
+
+### B338 — A change written to the database after a newer one can undo it
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-18, [issue #320](https://github.com/narrrl/proton-drive-linux/issues/320),
+looping the simulation `one_client_on_a_slow_link` (profile `one-client-wifi`, seed 7) with a check
+in `upsert_node_tx` that logged a row written with another name than the node's queued rename.
+**Where:** `StateGuard::drop` in `crates/pdfs-vfs/src/tree.rs`; `Core::apply_size_upgrade` in
+`crates/pdfs-fuse/src/sizes.rs`; `Drain::enqueue_staged_write` in
+`crates/pdfs-vfs/src/drain/commit.rs`
+
+**Repro:** A file's upload lands, or its folder's sizes are counted, while the file is renamed. With
+B337 fixed, a write put the old name in the node's row after the rename was queued in 6 of 2,585
+runs of the loop, and one of those runs ended with a conflict copy.
+
+**Cause.** A guard changes the tree under its lock and writes the rows it owes after it lets the
+lock go, so that a large listing does not hold the lock while SQLite writes. Two guards could then
+write in the other order than they changed the tree: the one that held the lock first could write
+last, and its row had the name from before the other's rename. Folder sizes and
+`enqueue_staged_write` did the same with nodes they copied under the lock and wrote after it,
+outside the guard. A listing of the folder lays the queued rows over Drive's answer (B166), so the
+old name came back, and a write to the new one made a conflict copy (B337 closed one way in).
+
+**Fix.** A guard with writes takes a turn under the lock and writes when the turns before it have.
+The lock is still let go before the writes; only writers wait for each other, and they already share
+one connection. Folder sizes write through the guard, and `enqueue_staged_write` through
+`StateGuard::finish_with`, which still returns the write's error.
+
+**Verified:** `tree::tests::guards_write_through_in_the_order_they_held_the_lock` lets a guard write
+5,000 rows and then a node, while a second guard writes the node after it. Without the fix the row
+keeps the first guard's name (5 of 5 runs); with it, the second's (5 of 5 runs).
+
+---
+
+### B337 — A file renamed as its upload lands can get its old name back
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-18, looping the simulation `one_client_on_a_slow_link` (profile
+`one-client-wifi`, seed 7) with B329 to B333 fixed. About one run in 1,200 failed the no-loss
+check: `b.txt` on Drive kept the old content, and the new one was in a conflict copy.
+**Where:** `Drain::queue_rename_authorized` in `crates/pdfs-vfs/src/drain/enqueue.rs`
+
+**Repro:** Write `d`, and while its upload is on the wire, `mv d b.txt` over an older `b.txt`.
+The upload lands a few milliseconds after the rename is queued. The folder is listed again after
+the rename has landed, and a write to `b.txt` then makes a new file, kept as a conflict copy.
+
+**Cause.** A queued rename put its op in the queue first, and moved the node in the tree after,
+under the tree's lock. An upload that landed in between held the lock, saw the rename queued, and
+kept the name the tree still had as the user's (`Drain::place_landed`, B146, B172): the old one.
+It wrote that name to the node's row when it let the lock go, and that write could reach the
+database after the rename had written the new name. The row then had the old name while the
+rename was queued, and after it landed. A listing of the folder lays what the queue held when it
+began over Drive's answer (B166). Drive had the new name, but the listing took the row's, and
+put the file back under `d`. `b.txt` was then not found, and the next write to it made a new
+file, which Drive refused under that name and kept as a conflict copy.
+
+**Fix.** The rename op is queued under the same guard that moves the node in the tree, so whoever
+holds the lock sees both or neither.
+
+**Verified:** `standalone::tests::a_queued_rename_is_queued_and_in_the_tree_at_once` holds the
+tree's lock while a rename is queued over a queued one, and compares the queued name with the
+tree's. Without the fix the queue has `b.txt` while the tree still has `c` (fails every run);
+with it they agree (5 of 5 runs). In the loop that found it, a write put the old name over a
+queued rename about once in 44 runs before the fix, and 6 times in 2,585 runs after it. Four of
+those 6 came from a landing and two from folder sizes (`apply_size_upgrade`). Each had read the
+tree before the rename and reached the database after the rename was queued, which is issue #320
+and not this window. One run failed for it.
+
+---
+
+### B336 — A restart during a sync pass showed the folder as a sync error
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-19, in the account run before 4.4.1. A restart case stopped the daemon while a
+mirror pass was uploading an 8 MiB file. The shutdown waited its 10 s for the pass and went on
+without it, and the next start logged `sync: folders left syncing by the last run set to error`.
+The run took the folder's `error` for a failed pass and stopped.
+**Where:** `Db::sync_folders_reset_syncing` in `crates/pdfs-store/src/db/sync.rs`, called when
+the engine starts in `crates/pdfs-sync/src/mirror/engine.rs`
+
+**Cause.** B294 made the engine move a folder left in `syncing` out of that state when it starts,
+since its next pass can be hours away. It chose `error`. A pass cut short by a restart, or by a
+shutdown that did not wait for it, has not failed: the next pass carries on from where it
+stopped. Until then the app showed "sync error", the folder counted as one that needs attention,
+and `pdfs diagnose` warned about it. A real error in the next pass did not notify either, as the
+folder was already in `error`.
+
+**Fix.** The engine sets such a folder to `interrupted`. The app shows "waiting to resume sync",
+and the folder does not count as needing attention. It is not `idle`, so a switch to on-demand
+still waits for a pass that finishes.
+
+---
+
+### B335 — A refresh and a restore left the kernel showing the old file for up to 30 s
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-19, reading why `pdfs versions lists and restores an earlier revision` took 34 s
+in the account run before 4.4.1. The restore went out at 23:58:42; the daemon downloaded the file
+once, 0.4 s later, and then neither listed the folder nor read the file again until 23:59:07,
+though the case ran `pdfs refresh` and read the file about once a second.
+**Where:** `Core::refresh_dir` in `crates/pdfs-fuse/src/requests.rs`; `Revisions::restore` and
+`Core::content_replaced` in `crates/pdfs-fuse/src/revisions.rs`
+
+**Repro:** `sim::daemon::tests::a_refresh_shows_another_devices_revision_at_once`. Another device
+writes a longer revision of a file this mount has read; no event brings it, and the folder is
+refreshed. Before the fix a stat of the file still gave the old size, 5 bytes instead of 31.
+
+**Cause.** Two gaps.
+- `pdfs refresh` (and the app's Refresh) dropped the daemon's listing of the folder only. The
+  kernel keeps entries and attributes for `TTL` (30 s), so a stat or open of a name it knew never
+  reached the daemon, and the folder was not listed again until the entry expired.
+- Drive applies a restore in the background. The read right after the restore got the old
+  content, which was cached again, and the tree and the kernel kept the old size.
+
+**Fix.** A refresh drops the kernel's entries of the folder's children too, so their next lookup
+lists the folder again. A restore asks Drive for the file's active revision before it sends the
+restore, and afterwards waits up to 10 s, asking every 0.5 s, for a different one. It then drops
+the cached content, the parent's listing and the kernel's entry of the file. If Drive has not
+applied it by then, the event of the swap still brings it, as before.
+
+---
 
 ### B334 — A refresh right after an upload can show the file at its old size
 
@@ -510,6 +2468,9 @@ the create itself finds and adopts it.
 this way; with all six fixes, none of 1,820. The same seed-7 loop with all six fixes (#314, B134,
 B275, B331, B332, B333), six at a time for two hours, failed 1 of 1,820 runs, in a way none of them
 covers (a new `b.txt` landed as a conflict copy after `rename d -> b.txt` replaced the old one).
+
+---
+
 ### B332 — A new file under a name a lost create was sent as lands as a conflict copy
 
 **Status:** Fixed (unverified)
@@ -548,6 +2509,9 @@ ended this way; with all six fixes, none of 1,820. The same seed-7 loop with all
 B134, B275, B331, B332, B333), six at a time for two hours, failed 1 of 1,820 runs, in a way none of
 them covers (a new `b.txt` landed as a conflict copy after `rename d -> b.txt` replaced the old
 one).
+
+---
+
 ### B331 — A deleted file's trash took a new file's node on its way to Drive for its own
 
 **Status:** Fixed (unverified)
@@ -579,6 +2543,9 @@ answer to an empty file's create, and a create Drive refuses no longer uses up t
 way; with all six fixes, none of 1,820. The same seed-7 loop with all six fixes (#314, B134, B275,
 B331, B332, B333), six at a time for two hours, failed 1 of 1,820 runs, in a way none of them covers
 (a new `b.txt` landed as a conflict copy after `rename d -> b.txt` replaced the old one).
+
+---
+
 ### B330 — A new folder whose create lands while its parent is listed loses what is made in it
 
 **Status:** Fixed (unverified)
@@ -1331,6 +3298,9 @@ call either waited on something held elsewhere, or the fake left it without an a
 
 **Fix.** Not done. Needs a reproduction under load with the state directory and `daemon.log`
 of a failing run, which the simulation keeps.
+
+**Tried again (2026-12-25).** Seed 4 passed 364 of 364 times on `419f7f52` plus the B57 fix, eight runs at a
+time for eight minutes. Not reproduced, so the cause is still not known.
 
 ---
 
@@ -2587,7 +4557,7 @@ from scratch.
 
 ### B269 — A restore that skipped every folder reports success
 
-**Status:** Partly fixed
+**Status:** Fixed (unverified)
 **Found:** 2026-10-31, code audit after issue #46: the journal showed `restore complete
 restored=0 skipped=1` several times, and the user saw nothing.
 **Where:** the `RestoreSyncFolders` and `RestoreDeviceFolders` handler in
@@ -2608,8 +4578,14 @@ reasons as its detail, and warns in the journal. A database error partway now se
 `Rewatch` for the folders already restored before it returns. `pdfs devices join` points to
 `pdfs activity` for the result.
 
-Left: the app shows the result only in the activity feed, and nothing offers to replace or reset
-the folder in the way.
+The restore now answers when the folders are attached, which takes a few calls to Drive; the downloads
+come after, from the sync engine. A folder left out makes the answer an error that names it and says why
+(`RestoreOutcome::into_reply`), so the app and `pdfs devices join` show it at once.
+
+Not done: an offer to replace the folder in the way. The answer names it, and it can be removed from sync.
+
+**Test:** `sim::daemon::tests::a_restore_that_left_a_folder_out_says_so`. Before, the same request was
+answered with "restoring folders".
 
 ---
 
@@ -2797,8 +4773,7 @@ and 15 s) and recorded `attempts: 3` with the lock error.
 
 ### B262 — Watching a large synced folder holds up the sync engine, and a failed watch is never retried
 
-**Status:** Partly fixed. A watch is still set up before the first pass, and a failed watch
-is not shown in the folder's state.
+**Status:** Fixed (unverified). A watch is still set up before the first pass, on purpose.
 **Found:** 2026-10-31, code audit after issue #53.
 **Where:** `rewatch` and `engine_loop` in `crates/pdfs-fuse/src/sync/engine.rs`
 
@@ -2821,11 +4796,16 @@ line, the folder is never watched, and later changes are found only by the two-m
   is tried again every 10 minutes. The warning names `fs.inotify.max_user_watches`.
 - The watcher no longer follows symlinks.
 - Errors the watcher reports are logged.
-- Not done: the watch still runs before the folder's first pass. Watching first is what keeps
-  a change made during the pass from being missed, so the order stays; the cost is one walk
-  of a new folder's tree. A failed watch is not shown in the folder's state yet.
+- A folder that cannot be watched gets an entry in the activity feed, once until its watch works
+  again, and a warning in `pdfs diagnose` (`EngineHealth::note_unwatched`). So does every folder when
+  the watcher itself cannot start, as at `fs.inotify.max_user_instances`. A folder that is gone, such as
+  one on a disk that is not plugged in, is left out: its pass says that it is missing.
+- The watch still runs before the folder's first pass. Watching first is what keeps a change made
+  during the pass from being missed, so the order stays; the cost is one walk of a new folder's tree.
 
-**Test:** none for the watch failure itself; it needs the inotify limit reached.
+**Test:** `a_folder_that_cannot_be_watched_is_reported_once` and
+`a_folder_that_is_gone_is_not_reported_as_unwatched` in `pdfs-sync` for the report. None for the watch
+failure itself; it needs an inotify limit reached.
 
 ---
 
@@ -2883,8 +4863,7 @@ before its pass. A pause that lands between passes now stops the rest of the bur
 
 ### B259 — The sync engine can die or hang, and nothing shows it until a restart
 
-**Status:** Partly fixed. A hung pass is reported but not ended, and a panic outside a pass
-still stops the engine; it is reported, not restarted.
+**Status:** Partly fixed. A hung pass is reported but not ended.
 **Found:** 2026-10-31, issue #53: a newly added folder did not sync until the reporter restarted
 the app. All FUSE workers were idle, nothing was queued, and the warning-level journal was
 empty (B258).
@@ -2919,12 +4898,15 @@ is why it helps.
   progress for 15 minutes.
 - A first pass logs its start and end at info, as does any pass that changed something or
   took 30 s or more. A request for a folder the database cannot read is logged.
-- Not done: a deadline for a pass, and restarting an engine thread that has ended. The
-  channel's receiver ends with the thread, so a restart needs a new channel in every `Core`
-  clone.
+- A panic outside a pass starts the engine again on the same channel (`keep_running`), after 5 s
+  and then twice as long each time, up to 10 minutes. Nothing sent to it meanwhile is lost, and the
+  folders are watched and walked in full again.
+- Not done: a deadline for a pass. Each request in a pass is bounded, and a pass over a large folder
+  can rightly take hours.
 
-**Test:** `a_panicking_pass_is_contained_and_counted`, `the_running_pass_is_reported` and
-`the_engine_reads_as_stopped_once_its_thread_ends` in `pdfs-fuse`;
+**Test:** `a_panicking_pass_is_contained_and_counted`, `the_running_pass_is_reported`,
+`the_engine_reads_as_stopped_once_its_thread_ends`, `an_engine_that_panics_outside_a_pass_runs_again` and
+`a_message_sent_as_the_engine_panics_reaches_the_next_run` in `pdfs-sync`;
 `a_stopped_sync_engine_is_a_stall` and `only_a_quiet_sync_pass_is_a_stall` in the supervisor.
 
 ---
@@ -6579,8 +8561,7 @@ offline catches this race, and B117, if either comes back.
 
 ### B119 — Reading a file just written through the mount needs the network
 
-**Status:** Fixed (unverified since the second fix below; "regression B119" passed on one account
-run of 2026-10-03 and failed on the next).
+**Status:** Fixed.
 **Found:** 2026-10-02, by the account run on flaky Wi-Fi, which crashed at its very end. The
 run's last step reads back a file it wrote to compare digests. The Wi-Fi had dropped, the read
 waited for `open_revision` for 120 seconds and then failed with `EIO`, and the suite stopped with
@@ -6616,10 +8597,29 @@ queue before the count, so it always sees the upload in one of them. The op stil
 op restored after a crash would re-send a revision this daemon has not yet recorded as its own,
 and `revision_conflict` would keep it as a conflict copy.
 
-**Test:** the drain tests `a_landed_upload_stays_cached_unless_it_would_crowd_the_cache_out` and
+**Found again** on 2026-12-24, by "regression B119" in one of six account runs of the code
+for 4.5.0. It then passed 12 of 12 times when run without the rest of the suite.
+
+**Cause, third part.** A listing of the folder that is on the wire while a create lands adds the files
+that left the queue meanwhile (B166), as their rows have them. Until the tree has Drive's answer, the
+row has the time the file was made here and no revision. The landing then put Drive's time into the
+tree and stamped the cached bytes with it, and the listing put the older row back over it. The bytes
+no longer matched the tree, so the file counted as not cached and was downloaded again. Only a file
+whose two times differ by a second or more shows it.
+
+**Fix, third part.** `State::keep_revision_mtime` keeps what the tree has of a file at a revision when
+a node read without one arrives for it: a file does not lose its active revision, so that node is
+older.
+
+**Test:** the simulation test `a_listing_taken_while_a_create_lands_keeps_the_file_cached` (failed
+before the third fix), the drain tests
+`a_landed_upload_stays_cached_unless_it_would_crowd_the_cache_out` and
 `a_landing_upload_counts_until_its_guard_goes`, `a_landed_upload_stays_pending_until_its_bytes_are_cached`
 in `lib.rs`, and the acceptance case "regression B119", which writes two files, waits for the
 queue and expects `pdfs ls` to list both as cached.
+
+**Verified:** on 2026-12-24 "regression B119" passed in all five places it ran in, in a full acceptance run
+on two accounts with the third fix.
 
 ---
 
@@ -8644,8 +10644,7 @@ errno contract; they pass unchanged.
 
 ### B72 — `pdfs trash` never returns
 
-**Status:** Hardened in-tree 2026-07-26 — the hang is gone by construction; the
-underlying slowness of the first refresh is still unmeasured (live-pending).
+**Status:** Fixed and verified live (2026-12-25)
 **Found:** capturing a trash baseline before the B69/B70 live validation. `pdfs trash`
 produced no output and was still running when killed at 120 s. Daemon was healthy
 and every other CLI call (`pdfs sync list`, `pdfs --version`) returned promptly.
@@ -8690,13 +10689,16 @@ to on-storage size) is the next lever.
 operation, including the B71 sweep. It needs to work before the sweep is allowed
 to trash anything.
 
+**Measured live (2026-12-25).** 4.4.3 with a new database: 78 items in the trash were listed in 2.8 s and
+878 in 5.4 s, of which 0.4 s was the list of uids. The next `pdfs trash` was answered at once. So the
+first refresh is no longer slow enough to matter.
+
 ---
 
 ### B71 — Conflict sweep is not production-ready (auto-trash loop, CRIT-13)
 
-**Status:** Blockers 1–4 fixed in-tree 2026-07-26; items 5–10 and the remaining
-cleanup still open. The sweep is safe to leave running (it is report-only by
-default and cannot trash anything until explicitly switched to `enforce`).
+**Status:** Fixed (unverified). Items 1 to 4 were fixed on 2026-07-26, the rest on 2026-12-25. The sweep
+stays report-only by default; `enforce` has not been run on a live account.
 **Where:** `crates/pdfs-fuse/src/sweep.rs`, spawn site `crates/pdfs-fuse/src/mount.rs`,
 config surface `crates/pdfs-core/src/config.rs`.
 
@@ -8807,6 +10809,25 @@ grouped because they gate the same feature.
 - **Docs.** `docs/ARCHITECTURE.md` thread map does not list `pdfs-conflict-sweep`;
   `docs/RECOVERY.md` needs a "the sweep trashed a file, recover it from Proton
   trash" path.
+
+**Fix for the rest (2026-12-25):**
+
+- **5** was fixed earlier: the pass asks for names with the marker (`Db::live_files_named_with`).
+- **6:** still one call per copy, on purpose. What is read again just before the call is only worth
+  something right before it, and a batch puts the other copies in between. The sweep runs on its own
+  thread, and nothing waits for it.
+- **7:** the link is asked for before each copy, and an error that means Drive cannot be reached marks the
+  mount offline, which ends the trashing for that pass.
+- **8:** with several files of the original's name, the copy is a duplicate only if all of them have its
+  content.
+- **9:** a file under a folder in the trash is not a live file for the query.
+- **10:** the digest was wrong in one way: a write that is still queued changed the node's size and kept
+  its digest. An original edited to other content of the same size counted as identical to the copy of its
+  old content, and `enforce` would have trashed the copy. The digest now goes with the old size
+  (`nodes::set_unsealed_size`). The original is also read again just before the copy is trashed, and an
+  original that is open, has a queued write or is gone keeps the copy.
+- `conflict_notified` keeps only copies that are still there.
+- **Tests** for each interlock, against the fake Drive and a temporary database (`sweep::tests`).
 
 **Mitigating context from the 2026-07-26 pre-run snapshot:** the account had only
 2 conflict copies left, both divergent in size *and* `content_sha1`, so the
@@ -8941,9 +10962,8 @@ default (B71) precisely so that stays true until there is field evidence.
 
 ### B68 — Profile backup cannot be written to the device root
 
-**Status:** Partly fixed — the destination is fixed and verified live
-(2026-07-31, see **B78**); backup health is still invisible in the UI and the
-replacement-machine restore has not been re-run
+**Status:** Fixed. The destination (2026-07-31, see **B78**) and the restore (2026-12-25) are verified
+live. The retry of a failed backup is tested in simulation only.
 **Found:** complete managed-live mode matrix against the 1.0.0 release binary
 **Where:** `crates/pdfs-fuse/src/profile.rs`, profile backup destination
 
@@ -8961,11 +10981,33 @@ rather than directly at the device root, reuse that folder by stable identity,
 and make backup health visible. Verify upload, replacement, restart restore, and
 byte-identical fresh-state recovery on a dedicated account.
 
+**Fix for the health of the backup (2026-12-25).** A save that failed was dropped with a line in the journal.
+A folder added offline was in no backup until something else changed. The change is now noted in the database
+(`profile_due_since`) until a save took it, and a save that failed is tried again after 5 s, 30 s and 5 min, and
+when the link is back or the daemon starts. `pdfs diagnose` shows when the last save got through, or since
+when one is waiting and why. A change made just as a save ended could also be left out, and is not any more.
+
+The first save of a new computer could fail on its own: it listed the folder it had just made, which Drive
+may not list yet. It knows that folder to be empty and does not ask any more.
+
+Without a computer on Drive there is nothing to save, and `pdfs diagnose` gives no time then. A save that
+fails notes the change again if the save before it took that note.
+
+**Test:** `sim::daemon::tests::a_settings_backup_that_failed_offline_is_made_once_online`,
+`profile::tests::the_outcome_of_a_save_is_noted` and `a_failed_settings_backup_is_a_warning`.
+
+**Restored on a new computer, live (2026-12-25).** 4.4.3 on a dedicated account: a mirror folder and an
+on-demand folder with 21 files each, a pin and an ignore pattern. The settings, state, cache and both
+folders were moved away and the client was started anew. The host name was the same, so `pdfs sync restore
+--yes` found the computer without `pdfs devices adopt`. Both folders were back in their modes, all 42
+files byte-identical, with no conflict copies. The ignore pattern did not come back (B382). The pin did
+not either, which `RECOVERY.md` lists as a known gap.
+
 ---
 
 ### B67 — Fresh-state restore can silently select a new device (HIGH-22)
 
-**Status:** Open — 1.0 recovery blocker
+**Status:** Fixed (unverified)
 **Found:** 2026-07-22, 1.0 disaster-recovery audit
 **Where:** device discovery/adoption; `docs/RECOVERY.md`
 
@@ -8976,6 +11018,19 @@ the intended remote roots, making recovery appear complete while data is absent.
 **Required fix/test:** Require explicit adoption/confirmation on ambiguity and
 show old/proposed device and root IDs. Test state loss, hostname change,
 duplicates, renamed folders, multiple devices, and byte-identical restoration.
+
+**Repro:** `sim::daemon::tests::asking_what_can_be_restored_registers_no_computer` and
+`sim::daemon::tests::two_computers_with_this_hostname_are_not_guessed_between`, both from the two cases
+in #381.
+
+**Fix.** Finding out which computer this is and registering it are separate steps
+(`Devices::identify`, `Devices::ensure_device`). Asking what can be restored registers nothing. When
+several computers have this hostname, or a restore finds none with it while the account has others, the
+request fails with `ErrorKind::ChooseDevice`: the CLI lists the computers and the command to run, and
+the app asks. `pdfs devices adopt --new` is the answer that it is none of them.
+
+**Verified:** the two simulation tests. The drill with byte-identical restoration on a live account
+([RECOVERY.md](RECOVERY.md)) has not been run.
 
 ---
 
@@ -9165,7 +11220,7 @@ socket authority and permissions, not resource bounds.
 
 ### B57 — Event cursor can advance past unapplied state (HIGH-14)
 
-**Status:** Partly fixed — cursor now advances per successfully invalidated event; DB/apply fault tests remain
+**Status:** Fixed (unverified)
 **Found:** 2026-07-22, 1.0 event-recovery audit
 **Where:** `crates/pdfs-fuse/src/background.rs`, `run_event_sync`
 
@@ -9178,6 +11233,20 @@ and committing its cursor have no atomic relationship.
 cursor atomically, or advance only through the last durable event. Retry failed
 prerequisites. Crash/fault-test every event and cursor boundary, first seed,
 duplicate replay, malformed events, and database-full conditions.
+
+**Fix for a write that fails (2026-12-25).** An event drops its folder's listing in the tree at once and in
+the database right after. If the second failed, on a full disk say, it was only logged, and the cursor was
+stored all the same. After a restart the folder still counted as listed, and no event named it again: a file
+made on another device stayed out of sight. The database now remembers that a change to the tree was lost.
+Before the cursor is stored, no folder is left marked as listed, so the next start reads them all again. If
+that cannot be written either, the cursor stays and the events come again.
+
+**The other cases.** Restart between two events, a lost first cursor, a repeated event and a failed apply have
+tests in `pdfs_vfs::changes` and `sim::daemon` (B361, B362). The photo feed stores its changes and its cursor
+in one transaction (`photo_feed_failure_keeps_the_cursor_and_a_stale_listing_cannot_restore_deleted_rows`).
+
+**Test:** `a_change_whose_listing_could_not_be_dropped_on_disk_is_seen_after_a_restart` in `sim::daemon`. It
+fails in 3 of 3 runs without the fix and passes in 3 of 3 with it.
 
 ---
 
@@ -9202,7 +11271,12 @@ too, without changing the database; only a database with no tables yet is new. T
 with `optional()`, so a database error is no longer taken for "no version" either. Test:
 `refuses_a_malformed_or_missing_schema_version_without_touching_it`, which failed on `main`: a
 database holding only `schema_version = 'abc'` opened and was migrated from the first version.
-Left: checking that the tables match the version, and upgrade fixtures from every released schema.
+
+**Released schemas (2026-12-25).** No migration a release has shipped was changed later, compared over every
+release tag up to 4.4. So a database of any release has the tables that the migrations up to its version
+make. `a_released_migration_is_never_changed` keeps it that way. Upgrades are tested from a database 2.8.2
+wrote and from V16, V17, V35 and V40 fixtures, not from every version.
+Left: checking, as a database opens, that its tables match its version.
 
 ---
 
@@ -10664,7 +12738,7 @@ now succeed with `x` holding `b`.
 
 ### B12 — Cold enumeration is slow per entry, and goes superlinear past ~500
 
-**Status:** Both causes fixed and verified (2026-07-20); attr-invalidation follow-up unverified
+**Status:** Fixed and verified live (2026-07-20, the sizes 2026-12-25)
 **Found:** 2026-07-20, measuring improvements.md P2.8 ("pipeline
 `enumerate_nodes_detail`") before implementing it, to decide whether the
 bottleneck was network or crypto.
@@ -10855,6 +12929,10 @@ the running daemon for them.
 would parallelize the cliff rather than remove it, and at 793 entries the cliff is
 33 s of the 38.8 s — far more than concurrency could win back.
 
+**The sizes, live (2026-12-25).** 4.4.3 with a new database, a folder of 800 files: the names came in 1.55
+s. A `stat` of every file right after took 7.5 s in all and gave the real size each time, never a
+provisional one.
+
 ---
 
 ### B11 — A file moved while its create is still queued reads as empty
@@ -10915,7 +12993,7 @@ empty output before.
 
 ### B10 — GLib critical when the launcher closes over an in-flight open
 
-**Status:** Open (side finding)
+**Status:** Fixed (unverified)
 **Found:** 2026-07-19, seen in `pdfs-prompt` output immediately after a
 successful Enter-to-open while verifying B9.
 
@@ -10940,6 +13018,10 @@ teardown is exactly the shape of bug that later turns into one of those.
 
 **Where to start:** run `pdfs-prompt` under `G_DEBUG=fatal-criticals` to turn
 the warning into an abort and get a real backtrace naming the store.
+
+**Fix.** The step it came from is gone. Since `39ab4aae` (2026-07-22) the launcher does not close its window
+after an open: `Ui::dismiss` hides it, and the process stays for the next summon. Read in the code; the
+critical itself was not reproduced, before or after.
 
 ---
 

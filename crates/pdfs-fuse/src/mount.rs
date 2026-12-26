@@ -26,9 +26,13 @@ pub enum MountOutcome {
 /// ordinary existence checks (`is_dir`, `exists`) report as plain `false`: the
 /// path looks *absent* rather than broken. Callers that would otherwise treat
 /// that as "nothing to mount here" use this to tell the two apart.
+///
+/// Asked past the kernel's cache, which answers a plain `stat` of the mount's
+/// root for a while after the daemon died. An on-demand folder looked alive
+/// then, was not cleared, and stayed dead (`docs/BUGS.md` B395).
 pub(crate) fn is_stale_mount(path: &Path) -> bool {
     matches!(
-        std::fs::metadata(path).map_err(|e| e.raw_os_error()),
+        ask_for_attributes(path).map_err(|e| e.raw_os_error()),
         Err(Some(libc::ENOTCONN))
     )
 }
@@ -222,6 +226,67 @@ fn lazy_unmount(mountpoint: &Path) -> bool {
     false
 }
 
+/// How long a mount that is there already may take to answer.
+const MOUNT_ANSWER: Duration = Duration::from_secs(10);
+
+/// End the mount a killed daemon left at `mountpoint` if programs still wait on
+/// it.
+///
+/// The kernel ends a mount once the process that served it is gone, and a
+/// process is gone once all its threads are. A thread telling the kernel that
+/// an entry of a folder changed waits for that folder's lock, and not even
+/// `SIGKILL` ends the wait. A program deleting a file there holds the lock
+/// until the daemon answers. Killed in between, the daemon stayed half dead
+/// and the program hung for good, and the lazy unmount of the next start only
+/// hid the mount from others (`docs/BUGS.md` B393).
+///
+/// Aborting the connection fails what waits on it, which lets both go. A
+/// daemon that is alive answers for its root from memory, and is left alone.
+pub(super) fn end_hung_mount(mountpoint: &Path) {
+    let Some(connection) = pdfs_core::mountpoint::own_connection(mountpoint) else {
+        return;
+    };
+    let (answered, answer) = std::sync::mpsc::channel();
+    let root = mountpoint.to_path_buf();
+    // On a thread of its own: only the abort ends the wait.
+    let asked = std::thread::Builder::new()
+        .name("pdfs-mount-probe".into())
+        .spawn(move || {
+            let _ = ask_for_attributes(&root);
+            let _ = answered.send(());
+        });
+    if asked.is_ok()
+        && answer.recv_timeout(MOUNT_ANSWER) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    {
+        warn!(mountpoint = %mountpoint.display(), "a killed daemon's mount still holds programs up");
+        abort_fuse_connection(connection);
+        // Dead once the abort is through, which `is_stale_mount` goes by.
+        let _ = answer.recv_timeout(MOUNT_ANSWER);
+    }
+}
+
+/// Have whoever serves `path` say what it is, not the kernel's cache.
+fn ask_for_attributes(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `path` is a C string, and `found` is the buffer statx fills. A
+    // zeroed one is valid.
+    let answer = unsafe {
+        let mut found: libc::statx = std::mem::zeroed();
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_STATX_FORCE_SYNC,
+            libc::STATX_BASIC_STATS,
+            &mut found,
+        )
+    };
+    match answer {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 /// Make sure `mountpoint` is a directory a mount can go on, clearing a dead
 /// mount a killed daemon left there first.
 ///
@@ -230,6 +295,7 @@ fn lazy_unmount(mountpoint: &Path) -> bool {
 /// forever and never got as far as [`check_mountpoint`], which would have
 /// cleared the mount (`docs/BUGS.md` B279).
 pub fn prepare_mountpoint(mountpoint: &Path) -> std::io::Result<()> {
+    end_hung_mount(mountpoint);
     if is_stale_mount(mountpoint) {
         clear_stale_mount(mountpoint);
     }
@@ -363,9 +429,6 @@ pub struct MountOptions {
     /// Upload and download caps in bytes per second (`0` = no cap).
     pub upload_limit: u64,
     pub download_limit: u64,
-    /// Namespace changes through the mount are queued, not sent in the
-    /// syscall. See [`pdfs_core::config::AppConfig::local_first`].
-    pub local_first: bool,
 }
 
 /// Spawn one FUSE session rooted at an arbitrary remote node.
@@ -510,7 +573,6 @@ pub(crate) fn mount_with(
         sweep_mode,
         upload_limit,
         download_limit,
-        local_first,
     } = options;
     // Start the uptime clock here rather than at the first `pdfs diagnostics`,
     // so the age it reports is the daemon's own.
@@ -586,7 +648,7 @@ pub(crate) fn mount_with(
         Rank::State,
         State::new(db.clone(), share_access),
     ));
-    let sharing = super::sharing::Sharing::new(
+    let sharing = pdfs_vfs::sharing::Sharing::new(
         client.clone(),
         drive.clone(),
         rt.clone(),
@@ -623,7 +685,7 @@ pub(crate) fn mount_with(
         drain: super::drain::DrainState::default(),
         pin_work: Arc::new(Mutex::new(Default::default())),
         sizes: super::sizes::SizeState::new(),
-        trash_jobs: super::trash::TrashState::new(),
+        trash_jobs: pdfs_vfs::trash::TrashState::default(),
         shared: super::shared::SharedState::new(),
         quota: super::quota::QuotaCache::new(),
         sharing,
@@ -633,7 +695,6 @@ pub(crate) fn mount_with(
         shutdown,
         services: services.clone(),
         photo_jobs: super::photos::PhotoJobs::new(),
-        local_first,
         transfers,
         sync,
         events,
@@ -651,9 +712,9 @@ pub(crate) fn mount_with(
     // Writes queued by a previous run (or left behind by a crash) are still owed
     // an upload, and reads must be served from their staged blobs until they land.
     core.recovery().hydrate_pending();
-    // A replacing rename a stop cut off: its victim comes back, or its end
-    // state stands. After `hydrate_pending`, which hides queued trashes.
-    core.recovery().settle_replaces();
+    // A replacing rename a stop cut off: it is finished, or its victim comes
+    // back. After `hydrate_pending`, which hides queued trashes.
+    core.recovery().settle_replaces(true);
     // Then the writes that were fsynced but never closed, which the cache moved
     // aside at open. After `hydrate_pending`, so a recovered partial write can
     // see an already-queued write to the same node.
@@ -834,6 +895,16 @@ pub(crate) fn mount_with(
         "pdfs-photo-events",
         run_photos_event_sync(core.clone()),
     );
+    // Not in a simulation: `client` there reaches no API.
+    if matches!(host, Host::Daemon) {
+        workers.spawn_task(
+            &rt,
+            "pdfs-account-events",
+            account::run_account_sync(core.clone()),
+        );
+    }
+    // A save of the profile that did not get through before the last stop.
+    core.profile().resume_save();
     // Not in a simulation: `client` there reaches no API, and the thread, still
     // waiting on it after the stop, held the database a test opens next.
     if online && matches!(host, Host::Daemon) {

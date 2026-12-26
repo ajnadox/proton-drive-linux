@@ -27,12 +27,13 @@ use proton_drive_rs::proton_sdk::error::{ProtonError, Result};
 use proton_drive_rs::proton_sdk::ids::{DriveEventId, NodeUid, ShareId};
 use proton_drive_rs::{
     AvailableNameTarget, Device, DeviceType, DriveEvent, DriveEventScopeId, Node, NodeKind,
-    NodeMoveItem, Thumbnail, ThumbnailType, TrashedNode,
+    NodeMoveItem, Revision, Thumbnail, ThumbnailType, TrashedNode,
 };
 use sha1::{Digest, Sha1};
 
 use crate::{
-    DriveApi, NodeOutcomes, OutcomeStream, RevisionRead, RevisionUpload, digest::hex_lower,
+    DriveApi, NodeOutcomes, OutcomeStream, RevisionRead, RevisionUpload, SealedUpload,
+    digest::hex_lower,
 };
 
 /// What the media type of every document starts with.
@@ -213,20 +214,6 @@ impl Documents {
         }
         Ok(())
     }
-
-    /// Refuse to replace a document with file content, which would destroy it.
-    ///
-    /// The mount never gets here, since the tree refuses the write. A synced
-    /// folder can: its files are ordinary local ones. It costs one request per
-    /// replaced file, in the background.
-    async fn refuse_document(&self, uid: &NodeUid) -> Result<()> {
-        match self.inner.get_node(uid).await? {
-            Some(node) if is_document(&node) => Err(ProtonError::invalid_operation(
-                "this is a Proton Docs document; edit it in the browser",
-            )),
-            _ => Ok(()),
-        }
-    }
 }
 
 #[async_trait]
@@ -317,7 +304,7 @@ impl DriveApi for Documents {
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
         aead: bool,
-    ) -> Result<NodeUid> {
+    ) -> Result<SealedUpload> {
         self.inner
             .upload_file_from_dyn(
                 parent_uid,
@@ -342,7 +329,7 @@ impl DriveApi for Documents {
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
         aead: bool,
-    ) -> Result<NodeUid> {
+    ) -> Result<SealedUpload> {
         self.inner
             .upload_file_replacing_draft_from_dyn(
                 parent_uid,
@@ -364,8 +351,7 @@ impl DriveApi for Documents {
         intended_size: i64,
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
-    ) -> Result<()> {
-        self.refuse_document(file_uid).await?;
+    ) -> Result<SealedUpload> {
         self.inner
             .upload_new_revision_from_dyn(
                 file_uid,
@@ -386,7 +372,6 @@ impl DriveApi for Documents {
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
     ) -> Result<RevisionUpload> {
-        self.refuse_document(file_uid).await?;
         self.inner
             .upload_new_revision_over_dyn(
                 file_uid,
@@ -453,6 +438,18 @@ impl DriveApi for Documents {
             return Ok(());
         }
         self.write_link(file_uid, writer).await
+    }
+
+    async fn enumerate_revisions(&self, file_uid: &NodeUid) -> Result<Vec<Revision>> {
+        self.inner.enumerate_revisions(file_uid).await
+    }
+
+    async fn restore_revision(&self, file_uid: &NodeUid, revision_id: &str) -> Result<()> {
+        self.inner.restore_revision(file_uid, revision_id).await
+    }
+
+    async fn delete_revision(&self, file_uid: &NodeUid, revision_id: &str) -> Result<()> {
+        self.inner.delete_revision(file_uid, revision_id).await
     }
 
     async fn rename_node(
@@ -701,6 +698,7 @@ mod tests {
         let item = NodeMoveItem {
             uid: uid.clone(),
             target_name: Some("moved.protondoc".into()),
+            new_media_type: None,
         };
         let landed: Vec<_> = drive
             .move_nodes_streaming(vec![item], folder.clone())

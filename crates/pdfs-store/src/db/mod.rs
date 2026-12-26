@@ -24,7 +24,7 @@
 //! and never name a submodule.
 
 use parking_lot::Mutex;
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use pdfs_core::{Error, Result};
 use std::fs::File;
@@ -40,6 +40,7 @@ mod migrations;
 mod mounts;
 mod nodes;
 mod ops;
+mod photo_locations;
 mod photos;
 mod pins;
 mod replace;
@@ -57,11 +58,12 @@ pub use local::LocalFileHit;
 pub use maintenance::{DbStats, VacuumOutcome};
 pub use nodes::{PublishedSharedRoot, SearchHit, StoredNode};
 pub use ops::{
-    AttachedBlob, CreateLanding, CreateRetired, FAILING_ATTEMPTS, LOCAL_VOLUME, OP_CREATE,
-    OP_MKDIR, OP_RENAME, OP_REVISION, OP_TRASH, PARK_EXPIRY_MS, PARK_UNTIL, PendingCounts,
-    PendingOp, RenameMeta, local_lid, local_uid, op_supersedes,
+    AttachedBlob, CreateLanding, CreateRetired, FAILING_ATTEMPTS, LOCAL_VOLUME, NAME_HELD_ERROR,
+    OP_CREATE, OP_MKDIR, OP_RENAME, OP_REVISION, OP_TRASH, PARK_EXPIRY_MS, PARK_UNTIL,
+    PendingCounts, PendingOp, RenameMeta, local_lid, local_uid, op_supersedes,
 };
-pub use photos::{StoredPhoto, StoredPlace, THUMB_HAVE, THUMB_NONE, THUMB_UNKNOWN, TimelineRow};
+pub use photo_locations::{FileLocation, FileLocationCounts, StoredMapPoint, gallery_locations};
+pub use photos::{StoredPhoto, THUMB_HAVE, THUMB_NONE, THUMB_UNKNOWN, TimelineRow};
 pub use pins::PinRow;
 pub use replace::ReplaceIntent;
 pub use sync::{
@@ -116,6 +118,16 @@ pub struct Db {
     /// entries a previous run left behind can be told from this run's own
     /// (see `replace`).
     run: u64,
+    /// How many changes to the tree could not be written, and how many of
+    /// them [`Db::repair_lost_tree_writes`] has made up for.
+    lost_tree_writes: LostWrites,
+}
+
+/// See [`Db::repair_lost_tree_writes`].
+#[derive(Default)]
+struct LostWrites {
+    lost: std::sync::atomic::AtomicU64,
+    repaired: std::sync::atomic::AtomicU64,
 }
 
 /// Idle read-only connections, opened on demand and kept for reuse.
@@ -303,6 +315,7 @@ impl Db {
             }),
             _single_writer: single_writer,
             run: next_run(),
+            lost_tree_writes: LostWrites::default(),
         };
         // A drain claim names a worker thread in the process that took it, and
         // the single-writer lock above says that process is not running. Any
@@ -361,7 +374,7 @@ impl Db {
     /// Open the file, apply every PRAGMA, and migrate. Split out of
     /// [`open`](Self::open) so the corruption path can retry it verbatim.
     fn open_configured(path: &Path) -> Result<Connection> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // WAL: readers never block the single writer. NORMAL sync is the
         // standard durability/throughput tradeoff for WAL; the queue commits
         // that need more raise it to FULL for themselves (`Durable`).
@@ -386,6 +399,13 @@ impl Db {
         // (Bare SQLite does default to 0, which is where the belief that this
         // was unset came from. That default is not what we get.)
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // Take the write lock when a transaction begins. The timeout covers
+        // that, but not a transaction that has read and then comes to write:
+        // SQLite refuses it at once when the lock is taken. The daemon has one
+        // writer, but a read connection takes the lock for a moment as well,
+        // when it catches a commit half-way through the WAL index
+        // (`docs/BUGS.md` B368).
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
         // Page cache. The default is 2 MiB, against a schema whose hot table
         // stores a JSON blob per node — a listing of a few thousand files
         // evicts itself while it is being read.
@@ -410,6 +430,7 @@ impl Db {
             readers: None,
             _single_writer: None,
             run: next_run(),
+            lost_tree_writes: LostWrites::default(),
         };
         db.migrate()?;
         Ok(db.into_conn())
@@ -435,6 +456,7 @@ impl Db {
             readers: None,
             _single_writer: None,
             run: next_run(),
+            lost_tree_writes: LostWrites::default(),
         };
         db.migrate()?;
         Ok(db)
@@ -565,6 +587,7 @@ const SALVAGE: &[(&str, &str)] = &[
     ("sync_entry", "1"),
     ("pins", "1"),
     ("own_sealed_rev", "1"),
+    ("sent_upload", "1"),
 ];
 
 /// Copy what only this machine has out of the damaged database at `damaged`

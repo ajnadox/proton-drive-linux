@@ -12,16 +12,15 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use parking_lot::Mutex;
 use pdfs_core::control::{
-    FileThumbRequest, MappingProgress, PhotoItem, PhotoKind, PhotoLocation, PhotoThumb, PlaceInfo,
-    ThumbnailBuildStatus, Topic, is_audio_file_name, is_raw_image_name, is_thumbnail_image_name,
-    is_thumbnail_media_name,
+    FileThumbRequest, MappingProgress, PhotoItem, PhotoKind, PhotoThumb, ThumbnailBuildStatus,
+    Topic, is_audio_file_name, is_raw_image_name, is_thumbnail_image_name, is_thumbnail_media_name,
 };
 use pdfs_core::{CoreError, CoreResult};
 use pdfs_store::db::{self, StoredPhoto};
@@ -37,8 +36,8 @@ use super::events::EventHub;
 use super::shutdown::Shutdown;
 use super::transfers::{CountingWriter, TransferRegistry};
 use super::{
-    Core, PHOTOS_AVAILABLE, PHOTOS_SYNCED_MS, TIMELINE_ENRICH_CHUNK, ThumbnailMissCaches,
-    WriteAuthority, link, node_size, now_ms, parse_uid,
+    Core, PHOTOS_AVAILABLE, PHOTOS_SYNCED_MS, TIMELINE_ENRICH_CHUNK, TIMELINE_ENRICH_MIN_CHUNK,
+    TIMELINE_RETRY_MAX, ThumbnailMissCaches, WriteAuthority, link, node_size, now_ms, parse_uid,
 };
 use pdfs_core::control::TransferDirection;
 use pdfs_core::control::{ActivityKind, DirEntry};
@@ -118,10 +117,10 @@ const FOLDER_COVER_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 /// Largest folder cover image downloaded whole for a song's thumbnail.
 const FOLDER_COVER_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Largest thumbnail attached to an upload. Proton's own clients hold theirs to
-/// this, stepping the JPEG quality down until it fits.
+/// this, stepping the quality down until it fits.
 const UPLOAD_THUMB_MAX_BYTES: usize = 60 * 1024;
-/// JPEG qualities tried, in order, for an upload thumbnail over that size.
-const UPLOAD_THUMB_QUALITIES: [u8; 4] = [65, 50, 35, 20];
+/// WebP qualities tried, in order, for an upload thumbnail.
+const UPLOAD_THUMB_QUALITIES: [u8; 5] = [80, 65, 50, 35, 20];
 /// Largest still image read whole to render the thumbnail its upload carries.
 const UPLOAD_IMAGE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -139,6 +138,7 @@ const DECODE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 static DECODE_BUDGET: DecodeBudget = DecodeBudget::new(DECODE_BUDGET_BYTES);
 
 mod albums;
+mod locations;
 pub(crate) mod redate;
 pub(crate) mod takeout;
 pub(crate) use albums::AlbumOutcome;
@@ -253,7 +253,21 @@ pub(crate) struct PhotoJobs {
     /// as `(done, total)` photos; `None` when no refresh is resolving any. The
     /// Places view shows it while a library's locations are first read.
     pub(crate) timeline_progress: Arc<Mutex<Option<(usize, usize)>>>,
-    /// The same, for the album listing.
+    /// How many photos one metadata request of the timeline refresh asks for.
+    /// It halves when a request runs out of time and grows back when requests
+    /// come back quickly, so a slow machine or link settles on a size it can
+    /// finish (#347).
+    pub(crate) timeline_chunk: Arc<AtomicUsize>,
+    /// Failed background timeline refreshes in a row, and when the next one
+    /// may start. The event loop asks for a refresh every poll while photos
+    /// still need metadata; without this pause, a refresh that always fails
+    /// redid the same work every few seconds (#347).
+    pub(crate) timeline_retry: Arc<Mutex<(u32, Option<Instant>)>>,
+    /// True while photo files are read for their location (see
+    /// [`locations`]), and when the next pass may start.
+    pub(crate) location_reading: Arc<AtomicBool>,
+    pub(crate) location_next: Arc<Mutex<Option<Instant>>>,
+    /// True while a background refresh of the album listing runs.
     pub(crate) albums_refreshing: Arc<AtomicBool>,
     /// True while the similar-photo pass hashes thumbnails (see
     /// [`Photos::photo_similar`]), so asking again doesn't start a second one.
@@ -294,6 +308,10 @@ impl PhotoJobs {
         Self {
             timeline_refreshing: Arc::new(AtomicBool::new(false)),
             timeline_progress: Arc::new(Mutex::new(None)),
+            timeline_chunk: Arc::new(AtomicUsize::new(TIMELINE_ENRICH_CHUNK)),
+            timeline_retry: Arc::new(Mutex::new((0, None))),
+            location_reading: Arc::new(AtomicBool::new(false)),
+            location_next: Arc::new(Mutex::new(None)),
             albums_refreshing: Arc::new(AtomicBool::new(false)),
             similar_hashing: Arc::new(AtomicBool::new(false)),
             thumb_gen: Arc::new(Mutex::new(HashSet::new())),
@@ -579,6 +597,27 @@ fn scale_thumbnail_with_exiftool(
         None => return ScaleAttempt::Undecodable,
     };
     encode_thumb(&image)
+}
+
+/// The size and orientation of a picture on disk, from its header, for other
+/// clients to lay it out before they have the picture. `None` for a video and
+/// for a format this build cannot read.
+pub(crate) fn media_of_file(path: &Path) -> Option<proton_drive_rs::PhotoMedia> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (width, height) = decoder.dimensions();
+    let orientation = decoder.orientation().ok().map(|o| o.to_exif());
+    proton_drive_rs::PhotoMedia::from_claimed(
+        Some(f64::from(width)),
+        Some(f64::from(height)),
+        None,
+        orientation.map(f64::from),
+    )
 }
 
 /// Decode `bytes` and turn the picture the way its EXIF orientation says.
@@ -1211,7 +1250,7 @@ fn upload_thumbnails_with(
         debug!(name, "uploading without a thumbnail; none could be made");
         return Vec::new();
     };
-    fit_upload_thumb(thumb.bytes)
+    upload_thumb(&thumb.bytes)
         .and_then(|bytes| Thumbnail::new(ThumbnailType::Thumbnail, bytes).ok())
         .into_iter()
         .collect()
@@ -1230,22 +1269,18 @@ fn is_video_file(path: &Path, name: &str) -> bool {
         .is_ok_and(|()| first[0] == 0x47)
 }
 
-/// Re-encode a thumbnail at falling quality until it fits
-/// [`UPLOAD_THUMB_MAX_BYTES`], and at half the size if even the lowest quality
-/// doesn't. `None` if nothing fits.
-fn fit_upload_thumb(bytes: Vec<u8>) -> Option<Vec<u8>> {
-    if bytes.len() <= UPLOAD_THUMB_MAX_BYTES {
-        return Some(bytes);
-    }
-    let image = image::load_from_memory(&bytes).ok()?;
+/// The thumbnail an upload carries: WebP without EXIF, as Proton's guidelines
+/// ask ("Encode thumbnails as WebP, without EXIF data", developer.proton.me),
+/// at falling quality until it fits [`UPLOAD_THUMB_MAX_BYTES`], and at half the
+/// size if even the lowest quality doesn't. `None` if nothing fits.
+fn upload_thumb(bytes: &[u8]) -> Option<Vec<u8>> {
+    let image = image::load_from_memory(bytes).ok()?;
     let half = image.thumbnail(image.width() / 2, image.height() / 2);
     [image.to_rgb8(), half.to_rgb8()].iter().find_map(|image| {
+        let encoder = webp::Encoder::from_rgb(image.as_raw(), image.width(), image.height());
         UPLOAD_THUMB_QUALITIES.iter().find_map(|&quality| {
-            let mut smaller = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut smaller, quality)
-                .encode_image(image)
-                .ok()?;
-            (smaller.len() <= UPLOAD_THUMB_MAX_BYTES).then_some(smaller)
+            let encoded = encoder.encode_simple(false, f32::from(quality)).ok()?;
+            (encoded.len() <= UPLOAD_THUMB_MAX_BYTES).then(|| encoded.to_vec())
         })
     })
 }
@@ -1404,8 +1439,8 @@ mod thumb_tests {
     use super::{
         RawTempFile, ScaleAttempt, THUMB_EDGE, UPLOAD_IMAGE_MAX_BYTES, UPLOAD_THUMB_MAX_BYTES,
         VIDEO_HEAD_BYTES, VIDEO_WHOLE_MAX_BYTES, VideoSample, can_make_thumbnail, exiftool_binary,
-        ffmpeg_available, fit_upload_thumb, is_video_name, ratio_of, sample_video, scale_thumbnail,
-        scale_thumbnail_with_exiftool, similar_hashes, thumbnail_build_may_start,
+        ffmpeg_available, is_video_name, ratio_of, sample_video, scale_thumbnail,
+        scale_thumbnail_with_exiftool, similar_hashes, thumbnail_build_may_start, upload_thumb,
         upload_thumbnails_with, video_sample_thumbnail,
     };
     use crate::drive::RevisionRead;
@@ -2018,6 +2053,25 @@ mod thumb_tests {
         assert!(matches!(thumbnail.thumbnail_type, ThumbnailType::Thumbnail));
         assert!(thumbnail.content.len() <= UPLOAD_THUMB_MAX_BYTES);
         assert_eq!(ratio_of(&thumbnail.content), Some(4.0 / 3.0));
+        assert_webp_without_exif(&thumbnail.content);
+    }
+
+    /// Proton asks for "WebP, without EXIF data" (developer.proton.me).
+    fn assert_webp_without_exif(bytes: &[u8]) {
+        assert_eq!(
+            image::guess_format(bytes).ok(),
+            Some(image::ImageFormat::WebP),
+            "the thumbnail is WebP"
+        );
+        // A RIFF file of chunks: a four-byte tag, a little-endian length, the
+        // data and a pad byte to an even length.
+        let mut at = 12;
+        while at + 8 <= bytes.len() {
+            let tag = &bytes[at..at + 4];
+            assert_ne!(tag, b"EXIF", "the thumbnail carries no EXIF");
+            let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            at += 8 + len + len % 2;
+        }
     }
 
     #[test]
@@ -2061,8 +2115,8 @@ mod thumb_tests {
 
     #[test]
     fn an_oversized_thumbnail_is_squeezed_under_the_upload_limit() {
-        // Noise is the worst case for JPEG: at the gallery's quality a 512 px
-        // square of it lands far over the limit.
+        // Noise is the worst case for any lossy format: at the gallery's
+        // quality a 512 px square of it lands far over the limit.
         let mut seed = 0x2545_f491_u32;
         let noise = image::RgbImage::from_fn(THUMB_EDGE, THUMB_EDGE, |_, _| {
             seed ^= seed << 13;
@@ -2080,15 +2134,10 @@ mod thumb_tests {
             "the fixture is oversized"
         );
 
-        let fitted = fit_upload_thumb(bytes).expect("noise fits at half size");
+        let fitted = upload_thumb(&bytes).expect("noise fits");
         assert!(fitted.len() <= UPLOAD_THUMB_MAX_BYTES);
-        assert_eq!(ratio_of(&fitted), Some(1.0), "shrinking keeps the shape");
-        let small = jpeg(64, 64);
-        assert_eq!(
-            fit_upload_thumb(small.clone()),
-            Some(small),
-            "a small one is untouched"
-        );
+        assert_eq!(ratio_of(&fitted), Some(1.0), "squeezing keeps the shape");
+        assert_webp_without_exif(&fitted);
     }
 
     /// A `width`×`height` PNG, the cover a tag carries.

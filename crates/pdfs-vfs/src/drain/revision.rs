@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use pdfs_core::control::{ActivityKind, TransferDirection};
 use pdfs_core::timestamp::now_secs;
 use pdfs_core::transfers::CountingReader;
-use pdfs_drive::{media_type_for, node_revision_id, node_size, parse_uid};
+use pdfs_drive::{RevisionUpload, media_type_for, node_revision_id, node_size, parse_uid};
 use pdfs_store::cache::{Baseline, StagedWrite};
 use pdfs_store::db::{OP_RENAME, PendingOp};
 use proton_drive_rs::proton_sdk::error::ProtonError;
@@ -21,8 +21,7 @@ use proton_drive_rs::{Node, NodeKind};
 use tracing::{debug, error, info, warn};
 
 use super::{
-    Drain, DrainHost, LandingUpload, keeps_landed_upload, now_millis, placed_in, sent_sha1,
-    staged_sha1,
+    Drain, DrainHost, LandingUpload, keeps_landed_upload, now_millis, placed_in, staged_sha1,
 };
 use crate::open::Intervals;
 
@@ -136,8 +135,8 @@ impl<H: DrainHost> Drain<'_, H> {
         }
     }
 
-    /// Why a queued write must not be applied to its node, or `None` when it
-    /// still can be.
+    /// Whether a queued write can still be applied to its node, and over which
+    /// revision.
     ///
     /// A queued write is an edit of a specific revision. Time passes before it
     /// drains — indefinitely, if that is how long the network is gone — and in
@@ -154,20 +153,23 @@ impl<H: DrainHost> Drain<'_, H> {
         uid: &NodeUid,
         meta: &StagedWrite,
         blob: &Path,
-    ) -> DrainResult<Option<String>> {
+    ) -> DrainResult<Checked> {
         let Some(ref base) = meta.based_on else {
-            return Ok(None);
+            return Ok(Checked::Clear(None));
         };
-        let Some(node) = self.fetch_node_remote(uid)? else {
-            return Ok(Some("the file no longer exists remotely".into()));
+        let Some(node) = self.fetch_settled(uid)? else {
+            return Ok(Checked::Conflict(
+                "the file no longer exists remotely".into(),
+            ));
         };
         if node.trashed {
-            return Ok(Some("the file was trashed remotely".into()));
+            return Ok(Checked::Conflict("the file was trashed remotely".into()));
         }
+        let remote_rev = node_revision_id(&node);
         let placeholder = self.state.placeholders.lock().get(uid).cloned();
         let base = &placeholder_base(base, placeholder.as_ref());
         let Some(reason) = revision_changed(base, &node) else {
-            return Ok(None);
+            return Ok(Checked::Clear(remote_rev));
         };
         // The remote moved on from the baseline — normally a conflict. But if it
         // sits at a revision *this daemon* sealed, no other device changed the
@@ -175,7 +177,6 @@ impl<H: DrainHost> Drain<'_, H> {
         // reopened its download fd; B70 layer B). Chain onto it — supersede
         // instead of forking — so the finished bytes win the name rather than
         // being exiled to a `(sync-conflict)` copy.
-        let remote_rev = node_revision_id(&node);
         // The table, so the answer survives a restart (`own_sealed_rev`).
         let own_rev = self
             .db
@@ -184,7 +185,7 @@ impl<H: DrainHost> Drain<'_, H> {
         if is_own_self_supersede(meta.complete, remote_rev.as_deref(), own_rev.as_deref()) {
             debug!(%uid, ?remote_rev,
                    "queued write chains onto our own sealed revision; not a conflict");
-            return Ok(None);
+            return Ok(Checked::Clear(remote_rev));
         }
         // An earlier attempt at this write may have landed with its answer
         // lost: the remote then holds these very bytes in a revision we never
@@ -199,25 +200,29 @@ impl<H: DrainHost> Drain<'_, H> {
             && remote.eq_ignore_ascii_case(&staged_sha1(blob)?)
         {
             debug!(%uid, ?remote_rev, "the remote already holds the queued write; not a conflict");
-            return Ok(None);
+            return Ok(Checked::Clear(remote_rev));
         }
-        // An upload of ours landed and its read-back went unanswered, so its
+        // An upload of ours landed and its read-back went unanswered, or this
+        // daemon's predecessor was killed while it was on the wire, so its
         // revision id was never recorded as ours. The bytes it sent say the
         // same: the remote holds them, so no other device wrote since
-        // (docs/BUGS.md B157).
-        let sealed = self.state.sealed_unread.lock().get(uid).cloned();
-        if meta.complete
-            && let Some(sealed) = sealed
-            && let NodeKind::File {
-                content_sha1: Some(remote),
-                ..
-            } = &node.kind
-            && sealed.iter().any(|sha| remote.eq_ignore_ascii_case(sha))
-        {
+        // (docs/BUGS.md B157, B385).
+        let holds_sent = matches!(&node.kind, NodeKind::File { content_sha1: Some(remote), .. }
+            if self.db.sent_upload(&uid.to_string(), remote, now_millis()).unwrap_or_default());
+        if meta.complete && holds_sent {
             debug!(%uid, ?remote_rev, "queued write chains onto our own unread revision; not a conflict");
-            return Ok(None);
+            return Ok(Checked::Clear(remote_rev));
         }
-        Ok(Some(reason))
+        // A partial write goes over the bytes the file had. Those are the ones
+        // Drive holds when the last revision is ours and the write saw the file
+        // at its size: only the tree had not heard of the revision, because the
+        // daemon was killed right after the upload.
+        let ours = holds_sent || remote_rev.is_some() && remote_rev == own_rev;
+        if ours && !meta.complete && meta.base_size == node_size(&node) {
+            debug!(%uid, ?remote_rev, "partial write goes over our own revision; not a conflict");
+            return Ok(Checked::OverOurs(remote_rev, node.modification_time));
+        }
+        Ok(Checked::Conflict(reason))
     }
 
     /// Land a queued write that can no longer be applied to its own node as a
@@ -251,7 +256,7 @@ impl<H: DrainHost> Drain<'_, H> {
         // whose folder went with it: an upload into a folder Drive no longer
         // has fails on every retry (B150).
         let folder = match place.map(|(p, _)| p) {
-            Some(p) if self.fetch_node_remote(&p)?.is_some_and(|n| !n.trashed) => Some(p),
+            Some(p) if self.fetch_settled(&p)?.is_some_and(|n| !n.trashed) => Some(p),
             _ => None,
         };
         let Some(parent) = folder.or_else(|| self.host.root_uid()) else {
@@ -376,14 +381,8 @@ impl<H: DrainHost> Drain<'_, H> {
         if self.state.reading_back.lock().contains(&uid) {
             return Err(super::read_back_pending());
         }
-        if let Some(reason) = self.revision_conflict(&uid, &meta, &blob)? {
-            // An unlink sends its trash before it drops the write, and the
-            // check may have read the node in between. Asked before the queue
-            // below: the unlink lets go of the mark only once the write is
-            // gone (`docs/BUGS.md` B134).
-            if self.writes.is_trashing(&uid) {
-                return Err(super::trash_pending());
-            }
+        let checked = self.revision_conflict(&uid, &meta, &blob)?;
+        if let Checked::Conflict(reason) = checked {
             // Trashing the file from the mount drops its queued write, but not
             // from under a worker already holding it. That worker then finds the
             // node trashed — by us — and would upload the withdrawn bytes as a
@@ -396,6 +395,14 @@ impl<H: DrainHost> Drain<'_, H> {
             }
             return self.keep_as_conflict_copy(op, &blob, &meta, &uid, &reason);
         }
+        let over = match checked {
+            Checked::Clear(over) => over,
+            Checked::OverOurs(over, mtime) => {
+                meta.base_mtime = mtime;
+                over
+            }
+            Checked::Conflict(_) => unreachable!("a conflict returned above"),
+        };
 
         // An incomplete blob is authored bytes over zeros; the untouched ranges
         // have to be filled from the base before it can be sent. This is the case
@@ -421,8 +428,15 @@ impl<H: DrainHost> Drain<'_, H> {
             // The blob is whole now. Recorded, so that a retry after a lost
             // answer can match these bytes against the server's revision
             // (`revision_conflict`) instead of forking a conflict copy of the
-            // user's own write.
+            // user's own write. Beside the bytes too: a daemon killed after the
+            // upload landed finds them there with no op, and took them for a
+            // partial write of the revision before (B385). Synced first, or a
+            // power loss leaves zeros in a write that says it is whole.
+            file.sync_all()?;
             meta.complete = true;
+            if let Err(e) = self.cache.mark_scratch_durable(&blob, &meta) {
+                warn!(%uid, error = %e, "describing a gap-filled blob as whole failed");
+            }
             match serde_json::to_string(&meta) {
                 Ok(json) => {
                     let path = op.blob_path.as_deref().unwrap_or_default();
@@ -451,44 +465,63 @@ impl<H: DrainHost> Drain<'_, H> {
             debug!(%uid, "queued write withdrawn before it went out; dropping it");
             return Ok(());
         }
-        // What this upload sends, readable after a newer write discards the
-        // blob: Drive may still make the revision (`docs/BUGS.md` B322).
-        let mut sent_bytes = File::open(&blob)?;
+        // Drive may make the revision and lose its answer, or this daemon may be
+        // killed before it hears it. A retry of these bytes finds them there
+        // (B155), but a newer write that replaces this one before the retry is
+        // based on the revision before, and took this one for another device's
+        // (`docs/BUGS.md` B320, B322, B385). Noted before the first byte moves,
+        // as a create's bytes are.
+        let sha1 = staged_sha1(&blob)?;
+        self.db
+            .note_sent_upload(&uid.to_string(), &sha1, now_millis())?;
         let reader = CountingReader::new(File::open(&blob)?, &guard).with_cancel(cancel.flag());
+        // The revision this one replaces: a listing that still shows it after
+        // the upload is a late one (B334). Read before the upload, since the
+        // event sync may put the new revision in the tree before the read-back.
+        let replaced = self.tree_revision(&uid);
         let started = Instant::now();
-        let sent = self.host.block_on_within(
-            self.host.upload_limit(meta.len),
-            self.drive
-                .upload_new_revision_from(&uid, reader, meta.len as i64, thumbnails, None),
-        );
+        let len = meta.len as i64;
+        let sent = self
+            .host
+            .block_on_within(self.host.upload_limit(meta.len), async {
+                match over.as_deref() {
+                    // Only over the revision the check saw. Filling the gaps and
+                    // rendering a thumbnail can take a while, and another device,
+                    // or a mirror of the same folder, may have saved since
+                    // (`docs/BUGS.md` B352).
+                    Some(seen) => {
+                        self.drive
+                            .upload_new_revision_over(&uid, seen, reader, len, thumbnails, None)
+                            .await
+                    }
+                    None => self
+                        .drive
+                        .upload_new_revision_from(&uid, reader, len, thumbnails, None)
+                        .await
+                        .map(RevisionUpload::Sealed),
+                }
+            });
         let took = started.elapsed();
-        if let Err(e) = sent {
-            // Drive may have made the revision and lost only its answer. A
-            // retry of these bytes finds them there (B155), but a newer write
-            // that replaces this one before the retry is based on the revision
-            // before, and took this one for another device's: noted as ours
-            // like a read-back that went unanswered, it chains onto it
-            // (`docs/BUGS.md` B320). A refusal is Drive's answer: nothing
-            // landed, and the blob need not be read again to say so. Before
-            // the cancel below: a newer write that cancels an upload after its
-            // last byte was read does not stop it, and the error is then the
-            // lost answer, not the cancel (B275).
-            if !drive_refused(&e)
-                && let Ok(sha) = sent_sha1(&mut sent_bytes)
-            {
-                note_sealed_unread(&self.state.sealed_unread, &uid, sha);
+        let sealed = match sent {
+            Ok(RevisionUpload::Sealed(sealed)) => sealed.revision_id,
+            // Nothing was sent. The next attempt checks the file again and
+            // keeps the write as a conflict copy.
+            Ok(RevisionUpload::Moved | RevisionUpload::Trashed) => {
+                return Err(super::changed_since_check());
             }
-            if cancel.cancelled() {
-                // Not a failure, and not this op's row to retire: the write that
-                // cancelled us deleted it and took ownership of the staged blob
-                // when it superseded this revision. Leaving the blob alone here
-                // is the whole point — it is either already unlinked or it
-                // belongs to the newer op.
-                info!(%uid, "upload abandoned; a newer write superseded it");
-                return Ok(());
+            Err(e) => {
+                if cancel.cancelled() {
+                    // Not a failure, and not this op's row to retire: the write that
+                    // cancelled us deleted it and took ownership of the staged blob
+                    // when it superseded this revision. Leaving the blob alone here
+                    // is the whole point — it is either already unlinked or it
+                    // belongs to the newer op.
+                    info!(%uid, "upload abandoned; a newer write superseded it");
+                    return Ok(());
+                }
+                return Err(e.into());
             }
-            return Err(e.into());
-        }
+        };
         drop(cancel);
         drop(guard);
         // Only a completed upload times how long this file takes to send, which
@@ -517,13 +550,27 @@ impl<H: DrainHost> Drain<'_, H> {
         // B119). Adopted by link, not by value: the blob is the whole file, and
         // a video read into a `Vec` here is an OOM. `discard_staged` below drops
         // the staging name only — the cache keeps the inode.
-        self.refresh_after_upload(&uid, &blob, &mut sent_bytes, |mtime, size| {
-            if size == meta.len
-                && keeps_landed_upload(self.cache.is_pinned(&uid), meta.len, self.cache.budget())
-            {
-                let _ = self.cache.store_file(&uid, mtime, meta.len, &blob);
-            }
-        });
+        self.refresh_after_upload(
+            &uid,
+            &blob,
+            Sent {
+                sha1: &sha1,
+                len: meta.len,
+                revision: &sealed,
+            },
+            replaced,
+            |mtime, size| {
+                if size == meta.len
+                    && keeps_landed_upload(
+                        self.cache.is_pinned(&uid),
+                        meta.len,
+                        self.cache.budget(),
+                    )
+                {
+                    let _ = self.cache.store_file(&uid, mtime, meta.len, &blob);
+                }
+            },
+        );
         self.cache.discard_staged(&blob);
         self.host
             .log_activity(ActivityKind::Upload, &name, "uploaded", true);
@@ -537,6 +584,37 @@ impl<H: DrainHost> Drain<'_, H> {
             "pending upload landed"
         );
         Ok(())
+    }
+
+    /// Read `uid` back after its upload sealed `sealed`. Drive can answer with
+    /// the revision before for a moment after it seals one, so an answer at
+    /// another revision is asked again every [`READ_BACK_POLL`], for up to
+    /// [`READ_BACK_WAIT`]. Returns the last answer.
+    fn read_back(&self, uid: &NodeUid, sealed: &str) -> Result<Option<Node>, ProtonError> {
+        let started = Instant::now();
+        loop {
+            let fetched = self.fetch_node_remote(uid);
+            match &fetched {
+                Ok(Some(node))
+                    if is_late(node, sealed)
+                        && started.elapsed() + READ_BACK_POLL < READ_BACK_WAIT =>
+                {
+                    std::thread::sleep(READ_BACK_POLL);
+                }
+                _ => return fetched,
+            }
+        }
+    }
+
+    /// The revision the tree has for `uid`.
+    fn tree_revision(&self, uid: &NodeUid) -> Option<String> {
+        let mut revision = None;
+        self.with_tree(|st| {
+            if let Some(entry) = st.by_uid.get(uid).and_then(|ino| st.entries.get(ino)) {
+                revision = node_revision_id(&entry.node);
+            }
+        });
+        revision
     }
 
     /// Adopt the server's metadata for a node we have just uploaded a revision
@@ -578,7 +656,8 @@ impl<H: DrainHost> Drain<'_, H> {
         &self,
         uid: &NodeUid,
         blob: &Path,
-        sent: &mut File,
+        sent: Sent<'_>,
+        replaced: Option<String>,
         adopt: impl FnOnce(i64, u64),
     ) -> Option<Node> {
         // Asked before the read-back: the op went before it, so a rename queued
@@ -589,50 +668,47 @@ impl<H: DrainHost> Drain<'_, H> {
             .db
             .has_pending_op(&uid.to_string(), OP_RENAME)
             .unwrap_or(false);
-        let fetched = self.fetch_node_remote(uid);
-        if fetched.is_ok() {
-            self.state.sealed_unread.lock().remove(uid);
-        }
+        let fetched = self.read_back(uid, sent.revision);
+        let late = matches!(&fetched, Ok(Some(node)) if is_late(node, sent.revision));
         // This upload went after any write based on the create's placeholder.
         self.state.placeholders.lock().remove(uid);
         let node = match fetched {
-            Ok(Some(node)) => node,
+            Ok(Some(node)) if !late => node,
             // Trashed or deleted under us: the tree will hear it from the event
             // sync, which is better placed to unhook the inode than we are.
             Ok(None) => {
                 self.release_pending(uid, blob);
                 return None;
             }
-            Err(e) => {
-                warn!(%uid, error = %e,
-                      "refreshing metadata after an upload failed; \
-                       the next write to this file may conflict with itself");
-                // A blob that cannot be hashed leaves the bytes of an earlier
-                // upload noted here, which may still be the ones Drive holds
-                // (`docs/BUGS.md` B320).
-                if let Ok(sha) = sent_sha1(sent) {
-                    note_sealed_unread(&self.state.sealed_unread, uid, sha.clone());
-                    // A newer write queued while this upload was on the wire
-                    // is based on the revision before it. Drive now holds this
-                    // upload, known only by its bytes, and the note above
-                    // lives only in memory: after a restart the write took
-                    // the upload for another device's and forked
-                    // (`docs/BUGS.md` B322). Its sidecar says so instead.
-                    if self
-                        .pending_blob(uid)
-                        .is_some_and(|pending| pending.as_path() != blob)
-                        && let Ok(sent) = sent.metadata()
-                    {
-                        self.rebase_pending_onto(
-                            uid,
-                            Baseline {
-                                mtime: 0,
-                                size: sent.len(),
-                                hash: Some(sha),
-                                revision_id: None,
-                            },
-                        );
-                    }
+            unread => {
+                match unread {
+                    Err(e) => warn!(%uid, error = %e,
+                                    "refreshing metadata after an upload failed; \
+                                     the next write to this file may conflict with itself"),
+                    // Taken as is, the older revision was noted as the one this
+                    // upload sealed, and a listing still at it kept its size
+                    // (`docs/BUGS.md` B340).
+                    _ => warn!(%uid, revision = sent.revision,
+                               "Drive still answers with the revision before this upload's; \
+                                the next write to this file may conflict with itself"),
+                }
+                // A newer write queued while this upload was on the wire is based
+                // on the revision before it. Drive now holds this upload, known
+                // only by its bytes, so its sidecar says those (`docs/BUGS.md`
+                // B322).
+                if self
+                    .pending_blob(uid)
+                    .is_some_and(|pending| pending.as_path() != blob)
+                {
+                    self.rebase_pending_onto(
+                        uid,
+                        Baseline {
+                            mtime: 0,
+                            size: sent.len,
+                            hash: Some(sent.sha1.to_string()),
+                            revision_id: None,
+                        },
+                    );
                 }
                 // No newer write took over, so the tree's stamp is this upload's.
                 if self.pending_blob(uid).as_deref() == Some(blob) {
@@ -652,14 +728,6 @@ impl<H: DrainHost> Drain<'_, H> {
             }
         };
         adopt(node.modification_time, node_size(&node));
-        // The revision this one replaced, as the tree has it until the node is
-        // placed below: a listing that still shows it is a late one (B334).
-        let mut replaced = None;
-        self.with_tree(|st| {
-            if let Some(entry) = st.by_uid.get(uid).and_then(|ino| st.entries.get(ino)) {
-                replaced = node_revision_id(&entry.node);
-            }
-        });
         self.writes.note_sealed(&node, replaced);
         // This function's whole job is to bring the tree level with the revision
         // we just sealed, so the feed's report of that revision has nothing left
@@ -689,6 +757,9 @@ impl<H: DrainHost> Drain<'_, H> {
                     .set_own_sealed_rev(&uid.to_string(), &rev, now_millis())
                 {
                     warn!(%uid, error = %e, "persisting our sealed revision failed");
+                } else if let Err(e) = self.db.clear_sent_uploads(&uid.to_string()) {
+                    // The id says it from here on.
+                    debug!(%uid, error = %e, "clearing the notes of sent uploads failed");
                 }
             }
             // A write open from here until the tree has the node takes it as
@@ -843,6 +914,21 @@ pub fn adaptive_debounce(measured: Option<Duration>) -> Duration {
         .clamp(DRAIN_REVISION_DEBOUNCE, DRAIN_REVISION_DEBOUNCE_MAX)
 }
 
+/// What [`Drain::revision_conflict`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Checked {
+    /// The write can be applied, over this revision of the file. `None` when
+    /// the write has no recorded base, so Drive was not asked, or when Drive
+    /// named no revision.
+    Clear(Option<String>),
+    /// The partial write can be applied over this revision, which this machine
+    /// uploaded and the write's base does not name. Its gaps are filled from
+    /// there, at this modification time.
+    OverOurs(Option<String>, i64),
+    /// The write must not be applied, and why.
+    Conflict(String),
+}
+
 /// Whether the remote `node` moved on from the revision a queued write was
 /// `base`d on — the reason string when it did, `None` when the write can still be
 /// applied. Pure so it is testable without a live remote (the trashed/gone checks
@@ -936,39 +1022,23 @@ pub fn placeholder_base(base: &Baseline, placeholder: Option<&Baseline>) -> Base
     }
 }
 
-/// Note `sha` as the bytes of a revision of `uid` this daemon uploaded and
-/// whose id it does not know ([`DrainState::sealed_unread`](crate::drain::DrainState)).
-///
-/// At most [`SEALED_UNREAD_KEPT`] per file, the newest: a file written over
-/// and over on a link that keeps losing answers would grow the list without
-/// end until its next read-back.
-pub fn note_sealed_unread(
-    sealed: &Mutex<HashMap<NodeUid, Vec<String>>>,
-    uid: &NodeUid,
-    sha: String,
-) {
-    let mut sealed = sealed.lock();
-    let shas = sealed.entry(uid.clone()).or_default();
-    if !shas.contains(&sha) {
-        shas.push(sha);
-    }
-    if shas.len() > SEALED_UNREAD_KEPT {
-        let extra = shas.len() - SEALED_UNREAD_KEPT;
-        shas.drain(..extra);
-    }
+/// What an upload sent, and the revision Drive made of it.
+pub struct Sent<'a> {
+    pub sha1: &'a str,
+    pub len: u64,
+    pub revision: &'a str,
 }
 
-/// How many unread revisions [`note_sealed_unread`] keeps per file.
-pub const SEALED_UNREAD_KEPT: usize = 8;
+/// How long the read-back after an upload asks again while Drive answers with
+/// another revision than the one the upload sealed ([`Drain::read_back`]).
+const READ_BACK_WAIT: Duration = Duration::from_secs(10);
+/// How often it asks meanwhile.
+const READ_BACK_POLL: Duration = Duration::from_millis(500);
 
-/// Whether Drive itself refused the request (HTTP 4xx): it answered, so the
-/// request made nothing there. A lost answer, a timeout (408 included, which
-/// is how a request that never got an answer reports) or a 5xx from a gateway
-/// may have come after Drive made the revision.
-fn drive_refused(e: &ProtonError) -> bool {
-    !pdfs_drive::is_network_error(e)
-        && matches!(e, ProtonError::Api(api)
-            if (400..500).contains(&api.http_status) && api.http_status != 408)
+/// Whether `node`, read back after an upload sealed `sealed`, is at another
+/// revision. A read that does not carry the revision is taken as it is.
+fn is_late(node: &Node, sealed: &str) -> bool {
+    node_revision_id(node).is_some_and(|revision| revision != sealed)
 }
 
 /// Whether a queued write that found the remote moved on ([`revision_changed`]
@@ -1013,59 +1083,5 @@ impl<'a> ReadingBack<'a> {
 impl Drop for ReadingBack<'_> {
     fn drop(&mut self) {
         self.files.lock().remove(&self.uid);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proton_drive_rs::proton_sdk::api::ResponseCode;
-    use proton_drive_rs::proton_sdk::error::ProtonApiError;
-
-    fn api(http_status: u16) -> ProtonError {
-        ProtonError::Api(ProtonApiError {
-            code: ResponseCode::Unknown,
-            http_status,
-            message: String::new(),
-            details: None,
-        })
-    }
-
-    /// B320: only Drive's own refusal says an upload made nothing there.
-    #[test]
-    fn only_a_refusal_says_an_upload_did_not_land() {
-        assert!(drive_refused(&api(400)));
-        assert!(drive_refused(&api(422)));
-        assert!(!drive_refused(&api(408)));
-        assert!(!drive_refused(&ProtonError::Api(ProtonApiError {
-            code: ResponseCode::RequestTimeout,
-            http_status: 400,
-            message: String::new(),
-            details: None,
-        })));
-        assert!(!drive_refused(&api(500)));
-        assert!(!drive_refused(&api(504)));
-    }
-
-    /// B320: each upload's bytes are noted once, and a file keeps only the
-    /// newest few until its next read-back.
-    #[test]
-    fn unread_revisions_are_noted_once_and_kept_to_the_newest() {
-        let sealed = Mutex::new(HashMap::new());
-        let uid = parse_uid("vol~file").unwrap();
-        note_sealed_unread(&sealed, &uid, "a".to_string());
-        note_sealed_unread(&sealed, &uid, "a".to_string());
-        assert_eq!(sealed.lock()[&uid], vec!["a".to_string()]);
-
-        for n in 0..SEALED_UNREAD_KEPT + 3 {
-            note_sealed_unread(&sealed, &uid, format!("sha{n}"));
-        }
-        let kept = sealed.lock()[&uid].clone();
-        assert_eq!(kept.len(), SEALED_UNREAD_KEPT);
-        assert_eq!(kept.first().unwrap(), "sha3");
-        assert_eq!(
-            kept.last().unwrap(),
-            &format!("sha{}", SEALED_UNREAD_KEPT + 2)
-        );
     }
 }

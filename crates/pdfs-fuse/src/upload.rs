@@ -87,7 +87,7 @@ async fn run_uploads(
                 )
                 .await
             {
-                Ok(uid) => Ok((t.parent_ino, uid, t.size)),
+                Ok(sealed) => Ok((t.parent_ino, sealed.node_uid, t.size)),
                 Err(e) => Err((t.name, format!("upload: {e}"))),
             }
         });
@@ -217,11 +217,8 @@ impl Core {
         if name.is_empty() || name.contains('/') {
             return Err(CoreError::invalid(format!("invalid folder name: {name:?}")));
         }
-        self.ensure_children(pino)
-            .map_err(|e| self.errno_error(e, "enumerate"))?;
-        let existing = {
-            let st = self.state();
-            st.children.get(&pino).and_then(|kids| {
+        let existing = self
+            .listed(pino, |st, kids| {
                 kids.iter().find_map(|ino| {
                     st.entries
                         .get(ino)
@@ -229,7 +226,7 @@ impl Core {
                         .map(|entry| (*ino, entry.uid.clone()))
                 })
             })
-        };
+            .map_err(|e| self.errno_error(e, "enumerate"))?;
         if let Some((ino, uid)) = existing {
             self.require_uid_writable(&uid)
                 .map_err(|error| self.errno_error(error, "upload destination"))?;

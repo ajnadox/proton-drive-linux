@@ -23,7 +23,7 @@ use proton_drive_rs::proton_sdk::ids::NodeUid;
 use proton_drive_rs::{Node, NodeKind};
 use tracing::{error, warn};
 
-use crate::nodes::{apply_pending_sizes, node_visible, overlay_queued};
+use crate::nodes::{node_visible, overlay_queued};
 use crate::writes::WriteState;
 
 /// How many files one exact-size fetch asks Drive about at once.
@@ -126,21 +126,9 @@ impl<H: ListingsHost> Listings<H> {
         }
     }
 
-    /// Re-apply the optimistic size of any queued write to `nodes`.
-    ///
-    /// A node from Drive, or from its DB row, carries the size of the revision
-    /// Drive holds, which for a file with a write still queued is the size
-    /// before it, often 0 for a file created moments ago. A file that stats as
-    /// 0 bytes is one the kernel never reads (`docs/BUGS.md` B11).
-    ///
-    /// A file whose revision this mount sealed moments ago is first given that
-    /// revision, if Drive still lists the one before (B334).
+    /// Lay what this mount knows over a listing ([`WriteState::stamp_listed`]).
     pub fn stamp_pending_sizes(&self, nodes: &mut [Node]) {
-        self.writes.lay_sealed_over(nodes);
-        let sizes = self.writes.queued_sizes();
-        if !sizes.is_empty() {
-            apply_pending_sizes(nodes, &sizes);
-        }
+        self.writes.stamp_listed(nodes);
     }
 
     /// Ask Drive for `folder`'s children. For a folder of the account's own
@@ -153,7 +141,8 @@ impl<H: ListingsHost> Listings<H> {
     pub fn fetch(&self, folder: &NodeUid, own: bool) -> Result<Fetched, ListError> {
         // What is queued before Drive is asked: a create that lands while the
         // listing is on the wire is in neither Drive's answer nor the queue
-        // read after it (`docs/BUGS.md` B166).
+        // read after it (`docs/BUGS.md` B166). A move away that lands is still
+        // in Drive's answer, and no longer in the queue read after it (B339).
         let queued_before = own.then(|| self.db.queued_children(folder).ok()).flatten();
         // The admission covers the two calls to Drive.
         let admitted = self.rt.block_on(self.host.admit_listing());
@@ -167,10 +156,12 @@ impl<H: ListingsHost> Listings<H> {
             .map_err(|e| self.failed(&e, folder, "enumerate nodes failed"))?;
         drop(admitted);
         if own {
+            self.drop_withdrawn(folder, &mut nodes);
             match self.db.queued_children(folder) {
-                Ok((mut queued, gone)) => {
-                    if let Some((before, _)) = queued_before {
+                Ok((mut queued, mut gone)) => {
+                    if let Some((before, gone_before)) = queued_before {
                         queued.extend(self.landed_meanwhile(folder, before, &queued));
+                        gone.extend(self.moved_meanwhile(folder, gone_before, &gone));
                     }
                     overlay_queued(&mut nodes, queued, &gone);
                 }
@@ -195,6 +186,40 @@ impl<H: ListingsHost> Listings<H> {
         })?;
         self.stamp_pending_sizes(&mut nodes);
         Ok(nodes)
+    }
+
+    /// Leave out of Drive's answer for `folder` what a queued trash takes
+    /// away: a node it names by uid, and a node nothing here knows under a
+    /// name a withdrawn create holds.
+    ///
+    /// A file deleted while its create was on the wire is on Drive before the
+    /// create's answer arrives and the drain hides it. A listing taken in
+    /// between listed the deleted file again (`docs/BUGS.md` B343). Read
+    /// before [`WriteState::hidden`]: the trash holds the name until the
+    /// answer lands, the uid until it is retired, and the node is hidden
+    /// before then.
+    fn drop_withdrawn(&self, folder: &NodeUid, nodes: &mut Vec<Node>) {
+        let (names, uids) = match self.db.queued_trashes_in(&folder.to_string()) {
+            Ok(found) => found,
+            Err(e) => {
+                warn!(%folder, error = %e, "db queued_trashes_in failed");
+                return;
+            }
+        };
+        if names.is_empty() && uids.is_empty() {
+            return;
+        }
+        nodes.retain(|node| {
+            let uid = node.uid.to_string();
+            if uids.contains(&uid) {
+                return false;
+            }
+            if !names.contains(&node.name) {
+                return true;
+            }
+            // Known here, it is not the withdrawn create's node.
+            matches!(self.db.node_by_uid(&uid), Ok(Some(_)))
+        });
     }
 
     /// The nodes of `before`, queued in `folder` when its listing was asked
@@ -223,6 +248,32 @@ impl<H: ListingsHost> Listings<H> {
                 Vec::new()
             }
         }
+    }
+
+    /// The uids of `before`, queued away from `folder` when its listing was
+    /// asked of Drive, that are no longer queued in `after` and that the DB
+    /// has somewhere else now.
+    ///
+    /// Their move landed while the listing was on the wire, after Drive took
+    /// it, so Drive's answer still has them here and the queue no longer says
+    /// they left. One moved back meanwhile is here in the DB, and stays.
+    fn moved_meanwhile(
+        &self,
+        folder: &NodeUid,
+        before: HashSet<String>,
+        after: &HashSet<String>,
+    ) -> Vec<String> {
+        before
+            .into_iter()
+            .filter(|uid| !after.contains(uid))
+            .filter(|uid| match self.db.node_by_uid(uid) {
+                Ok(row) => row.is_none_or(|node| node.parent_uid.as_ref() != Some(folder)),
+                Err(e) => {
+                    warn!(%folder, error = %e, "db node_by_uid failed");
+                    false
+                }
+            })
+            .collect()
     }
 
     /// The nodes of `uids` with their exact sizes, asked of Drive in one call
@@ -290,7 +341,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use pdfs_drive::sim::fake_drive::{FakeClient, FakeDrive, Faults};
-    use pdfs_store::db::{OP_CREATE, PendingOp};
+    use pdfs_store::db::{OP_CREATE, OP_TRASH, PendingOp};
     use proton_drive_rs::proton_sdk::ids::{LinkId, VolumeId};
 
     use super::*;
@@ -458,6 +509,48 @@ mod tests {
         assert_eq!(names(&fetched.nodes), ["a.txt", "b.txt", "draft.txt"]);
         assert_eq!(fetched.listed.len(), 2, "Drive does not have it yet");
         assert!(fetched.nodes.iter().any(|n| n.uid == stand_in));
+    }
+
+    /// A file deleted while its create was on the wire: Drive made it, and
+    /// its answer has not landed yet. A listing taken then leaves it out
+    /// (`docs/BUGS.md` B343).
+    #[test]
+    fn a_withdrawn_create_drive_already_made_is_not_listed() {
+        let f = fixture();
+        let stand_in = f.queue_create("gone.txt");
+        let op = f.db.pending_ops().unwrap()[0].id;
+        f.db.record_op_failure(op, "on the wire", 0).unwrap();
+        f.drive.device().write("docs/gone.txt", b"made");
+        f.db.delete_ops_for_uid(&stand_in.to_string()).unwrap();
+
+        let fetched = f.listings.fetch(&f.folder, true).unwrap();
+        assert_eq!(names(&fetched.nodes), ["a.txt", "b.txt"]);
+        assert_eq!(fetched.listed.len(), 3, "Drive has it");
+    }
+
+    /// Once the answer lands the trash names the node by its real uid, until
+    /// it is retired (B343).
+    #[test]
+    fn a_node_a_queued_trash_takes_is_not_listed() {
+        let f = fixture();
+        let made = f.drive.device().write("docs/gone.txt", b"made");
+        f.db.enqueue_op(&PendingOp {
+            id: 0,
+            kind: OP_TRASH.to_string(),
+            uid: made.to_string(),
+            parent_uid: None,
+            name: Some("gone.txt".to_string()),
+            blob_path: None,
+            meta_json: None,
+            created_at: 1,
+            attempts: 0,
+            last_error: None,
+            next_attempt_at: 0,
+        })
+        .unwrap();
+
+        let fetched = f.listings.fetch(&f.folder, true).unwrap();
+        assert_eq!(names(&fetched.nodes), ["a.txt", "b.txt"]);
     }
 
     #[test]

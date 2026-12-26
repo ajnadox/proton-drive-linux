@@ -145,22 +145,18 @@ pub enum Request {
     /// the sets found so far; a front-end asks again until the reply's
     /// `hashing` is `None`. Replies with [`Response::PhotoSimilar`].
     PhotoSimilar,
-    /// The towns the photos were taken in, the one with the most photos first.
-    /// Only photos whose uploader recorded a location count. Replies with
-    /// [`Response::Places`].
-    PhotoPlaces,
-    /// Fetch a page of the photos taken in one town, newest first. `id` is the
-    /// town's id from [`Request::PhotoPlaces`]. Replies with
-    /// [`Response::Photos`], like an album page.
-    PlacePhotos {
-        id: u32,
-        offset: usize,
-        limit: usize,
+    /// Every located photo and where it was taken, for the map. Replies with
+    /// [`Response::PhotoMap`].
+    PhotoMap,
+    /// The timeline's photos among `uids`, newest first, for the photos picked
+    /// on the map. Replies with [`Response::Photos`].
+    PhotosByUid {
+        uids: Vec<String>,
     },
-    /// Every photo taken in one town with where exactly it was taken, for the
-    /// map's close-up. Replies with [`Response::PhotoLocations`].
-    PlaceLocations {
-        id: u32,
+    /// Start or stop reading photo files for the location Proton does not
+    /// list. The choice is kept for photos added later.
+    SetLocationReads {
+        on: bool,
     },
     /// List the account's photo albums, newest activity first, including the
     /// albums other people share with us. Metadata only — an album's cover
@@ -595,6 +591,10 @@ pub enum Request {
     AdoptDevice {
         uid: Option<String>,
     },
+    /// Register this machine as a new computer, also when the account has one
+    /// with its hostname. The answer to [`ErrorKind::ChooseDevice`] when none
+    /// of the account's computers is this one. Replies with [`Response::Ok`].
+    RegisterDevice,
     /// Move every folder another device backs up into this machine's own
     /// device, as server-side moves on the main volume. The other device stays
     /// registered, without those folders. Sync folders here that already track
@@ -698,7 +698,8 @@ pub enum Request {
     /// [`Response::RestorableFolders`].
     ListRestorableFolders,
     /// Attach the given remote device folders to local paths and sync them down.
-    /// Replies with [`Response::Ok`].
+    /// Replies with [`Response::Ok`] once all are attached, or with an error
+    /// that says which were left out and why. The downloads follow.
     RestoreSyncFolders {
         items: Vec<RestoreItem>,
     },
@@ -770,6 +771,19 @@ pub enum Request {
     },
     /// The by-uid twin of [`Request::RemoveShareEntry`].
     RemoveShareEntryByUid {
+        uid: String,
+        id: String,
+        kind: ShareEntryKind,
+    },
+    /// Send the email of a pending invitation on the node at `path` again.
+    /// Replies with [`Response::Ok`]; a member has no invitation to send.
+    ResendShareInvite {
+        path: String,
+        id: String,
+        kind: ShareEntryKind,
+    },
+    /// The by-uid twin of [`Request::ResendShareInvite`].
+    ResendShareInviteByUid {
         uid: String,
         id: String,
         kind: ShareEntryKind,
@@ -972,6 +986,8 @@ pub enum Topic {
     Files,
     /// The photos timeline or albums.
     Photos,
+    /// Where photos were taken: a location was read that was not known.
+    Places,
     /// The visible set of gallery media changed.
     GalleryVisibility,
     /// A remote Gallery visibility update arrived or its state became unavailable.
@@ -1000,9 +1016,10 @@ impl Topic {
     /// Every topic a front-end can act on. A new subscription is told all of
     /// them have changed, so it catches up on whatever happened while it was
     /// not connected.
-    pub const ALL: [Topic; 12] = [
+    pub const ALL: [Topic; 13] = [
         Topic::Files,
         Topic::Photos,
+        Topic::Places,
         Topic::GalleryVisibility,
         Topic::GalleryVisibilitySynced,
         Topic::Trash,
@@ -1247,7 +1264,7 @@ pub struct SyncFolderInfo {
     /// heading there — the request was accepted, not rejected.
     #[serde(default)]
     pub pending_mode: Option<String>,
-    /// `idle` | `syncing` | `error` | `conflict`.
+    /// `idle` | `syncing` | `interrupted` | `error` | `conflict`.
     pub state: String,
     /// Last successful sync, epoch seconds; `0` if never.
     pub last_sync: i64,
@@ -1983,34 +2000,32 @@ pub struct AlbumInfo {
     pub shared: bool,
 }
 
-/// One town in a [`Response::Places`] listing.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct PlaceInfo {
-    /// The town's GeoNames id — what [`Request::PlacePhotos`] takes.
-    pub id: u32,
-    /// The town's name, as the town itself spells it.
-    pub name: String,
-    /// ISO 3166-1 alpha-2 code of the town's country.
-    pub country: String,
-    /// Where the town is, in decimal degrees, for the map. Zero from a daemon
-    /// older than the map.
-    #[serde(default)]
+/// One photo on the map and where it was taken, in decimal degrees. Part of
+/// [`Response::PhotoMap`], which holds a whole library's: it carries only what
+/// the map draws, and [`Request::PhotosByUid`] gives the rest.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MapPoint {
+    pub uid: String,
+    pub capture_time: i64,
     pub latitude: f64,
-    #[serde(default)]
     pub longitude: f64,
-    /// How many photos were taken there, counting a RAW+JPEG shot once.
-    pub photo_count: usize,
-    /// The newest photo taken there, shown as the place's cover.
-    pub cover: PhotoItem,
+    /// The town it was taken in; `None` far from any.
+    #[serde(default)]
+    pub place_id: Option<u32>,
 }
 
-/// One photo and where it was taken, in decimal degrees. Part of
-/// [`Response::PhotoLocations`].
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct PhotoLocation {
-    pub photo: PhotoItem,
-    pub latitude: f64,
-    pub longitude: f64,
+/// How reading photo files for their location stands. Part of
+/// [`Response::PhotoMap`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocationReads {
+    /// Whether the user asked for it.
+    pub enabled: bool,
+    /// Whether a pass is reading right now.
+    pub running: bool,
+    /// Files read so far.
+    pub read: usize,
+    /// Photos without a location whose file has not been read.
+    pub left: usize,
 }
 
 /// How many of the timeline's photos a running refresh has read the metadata
@@ -2372,6 +2387,10 @@ pub struct Diagnostics {
     /// The folder-sync engine. `None` from a daemon that predates the field.
     #[serde(default)]
     pub sync: Option<SyncEngineState>,
+    /// The backup of this computer's folders and settings on Drive. `None`
+    /// from a daemon that predates the field.
+    #[serde(default)]
+    pub profile_backup: Option<ProfileBackupState>,
     /// Every kind of call made to Drive since start: how many, how many
     /// failed, and how long they took. Empty from a daemon that predates the
     /// field.
@@ -2550,6 +2569,19 @@ pub struct ServiceState {
     pub age_secs: u64,
 }
 
+/// How the backup of this computer's folders, pins and settings on Drive is
+/// doing, in [`Diagnostics::profile_backup`]. Another computer restores from it.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct ProfileBackupState {
+    /// When the last save got through (epoch seconds), if one did since the
+    /// daemon keeps the time.
+    pub saved_at: Option<i64>,
+    /// Since when a change waits to be saved (epoch seconds).
+    pub due_since: Option<i64>,
+    /// Why the last save failed. `None` once one worked.
+    pub error: Option<String>,
+}
+
 /// One kind of call to Drive, in [`Diagnostics::drive_calls`].
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DriveCallStat {
@@ -2593,8 +2625,14 @@ pub struct SyncEngineState {
     pub pass_age_secs: u64,
     /// How long since that pass last reported progress.
     pub pass_idle_secs: u64,
-    /// Passes that ended in a panic since the daemon started.
+    /// Panics since the daemon started, in a pass or in the engine around it.
+    /// Neither ends the engine.
     pub panics: u64,
+    /// The synced folders whose files cannot be watched for changes, by local
+    /// path. Their changes are found by the poll only. Empty from a daemon
+    /// that predates the field.
+    #[serde(default)]
+    pub unwatched: Vec<String>,
     /// Where the running pass, and the last pass over each folder, spent their
     /// time. Empty from a daemon that predates the field.
     #[serde(default)]
@@ -2915,18 +2953,15 @@ pub enum Response {
         #[serde(default)]
         uncompared: usize,
     },
-    /// The towns the photos were taken in (reply to [`Request::PhotoPlaces`]),
-    /// and how far a running timeline refresh has got reading photo locations
-    /// — `None` when none is reading any.
-    Places {
-        items: Vec<PlaceInfo>,
+    /// Every located photo, newest first (reply to [`Request::PhotoMap`]).
+    /// `mapping` says how far a running timeline refresh has got reading the
+    /// metadata of photos it sees for the first time, `None` when none is.
+    PhotoMap {
+        points: Vec<MapPoint>,
+        #[serde(default)]
+        reads: LocationReads,
         #[serde(default)]
         mapping: Option<MappingProgress>,
-    },
-    /// The photos of one town, each with its location (reply to
-    /// [`Request::PlaceLocations`]).
-    PhotoLocations {
-        items: Vec<PhotoLocation>,
     },
     /// Thumbnails for a [`Request::PhotoThumbs`] batch.
     Thumbs {
@@ -3131,6 +3166,11 @@ pub enum ErrorKind {
     /// because the user *can* fix it, and distinct from [`Remote`](Self::Remote)
     /// because retrying an upload that did not fit will not make it fit.
     Quota,
+    /// The account has computers this machine could be, and guessing would mix
+    /// up two backups or hide one. The caller asks the user, then answers with
+    /// [`Request::AdoptDevice`] or [`Request::RegisterDevice`] and repeats the
+    /// request.
+    ChooseDevice,
     /// Something on this machine failed: the database, the content cache, the
     /// filesystem. Not the user's doing and not theirs to fix.
     #[default]
@@ -3874,53 +3914,36 @@ mod tests {
         }
     }
 
-    /// A place listing and a place page cross the wire intact: a mangled id
-    /// would open the wrong town.
+    /// The map and the photos picked on it cross the wire intact, and a reply
+    /// that leaves out the progress fields still parses.
     #[test]
-    fn places_requests_and_reply_roundtrip() {
+    fn photo_map_requests_and_reply_roundtrip() {
         for req in [
-            Request::PhotoPlaces,
-            Request::PlacePhotos {
-                id: 2950159,
-                offset: 60,
-                limit: 30,
+            Request::PhotoMap,
+            Request::PhotosByUid {
+                uids: vec!["vol~b2".into()],
             },
-            Request::PlaceLocations { id: 2950159 },
+            Request::SetLocationReads { on: true },
         ] {
             let line = serde_json::to_string(&req).unwrap();
             let back: Request = serde_json::from_str(&line).unwrap();
             assert_eq!(line, serde_json::to_string(&back).unwrap());
         }
 
-        let line = r#"{"Places":{"items":[{"id":2950159,"name":"Berlin","country":"DE","photo_count":2,
-            "cover":{"uid":"vol~b2","capture_time":1700000000,"thumb_path":null,"name":"b2.jpg","ratio":null,"no_thumb":false}}]}}"#;
-        let Response::Places { items, mapping } = serde_json::from_str(line).unwrap() else {
-            panic!("not a place listing");
-        };
-        assert_eq!(items.len(), 1);
-        assert_eq!((items[0].id, items[0].country.as_str()), (2950159, "DE"));
-        assert_eq!(items[0].cover.uid, "vol~b2");
-        // A daemon from before the progress field still parses: no mapping.
-        assert_eq!(mapping, None);
-
-        let reply = Response::Places {
-            items: Vec::new(),
-            mapping: Some(MappingProgress {
-                done: 120,
-                total: 480,
-            }),
-        };
-        let line = serde_json::to_string(&reply).unwrap();
-        let Response::Places { mapping, .. } = serde_json::from_str(&line).unwrap() else {
-            panic!("not a place listing");
-        };
-        assert_eq!(
+        let line = r#"{"PhotoMap":{"points":[{"uid":"vol~b2","capture_time":1700000000,
+            "latitude":52.52,"longitude":13.405}]}}"#;
+        let Response::PhotoMap {
+            points,
+            reads,
             mapping,
-            Some(MappingProgress {
-                done: 120,
-                total: 480
-            })
-        );
+        } = serde_json::from_str(line).unwrap()
+        else {
+            panic!("not a photo map");
+        };
+        assert_eq!(points.len(), 1);
+        assert_eq!((points[0].latitude, points[0].longitude), (52.52, 13.405));
+        assert_eq!(points[0].place_id, None);
+        assert_eq!((reads, mapping), (LocationReads::default(), None));
     }
 
     /// The sharing and devices requests must survive the same line-delimited JSON
@@ -3963,6 +3986,7 @@ mod tests {
                 uid: Some("dev-1".into()),
             },
             Request::AdoptDevice { uid: None },
+            Request::RegisterDevice,
             Request::MigrateDevice {
                 uid: "dev-2".into(),
             },
@@ -4012,6 +4036,11 @@ mod tests {
                 id: "mid-1".into(),
                 kind: ShareEntryKind::Member,
                 role: "admin".into(),
+            },
+            Request::ResendShareInvite {
+                path: "a/b".into(),
+                id: "inv-1".into(),
+                kind: ShareEntryKind::ExternalInvite,
             },
             Request::RemoveShareEntry {
                 path: "a/b".into(),
@@ -4420,6 +4449,14 @@ mod tests {
                 "RemoveShareEntryByUid",
             ),
             (
+                Request::ResendShareInviteByUid {
+                    uid: "vol~link".into(),
+                    id: "invite".into(),
+                    kind: ShareEntryKind::ProtonInvite,
+                },
+                "ResendShareInviteByUid",
+            ),
+            (
                 Request::CreatePublicLinkByUid {
                     uid: "vol~link".into(),
                     role: "viewer".into(),
@@ -4468,6 +4505,7 @@ mod tests {
                 | Request::ListShareByUid { uid }
                 | Request::UpdateShareRoleByUid { uid, .. }
                 | Request::RemoveShareEntryByUid { uid, .. }
+                | Request::ResendShareInviteByUid { uid, .. }
                 | Request::CreatePublicLinkByUid { uid, .. }
                 | Request::RemovePublicLinkByUid { uid, .. }
                 | Request::UpdatePublicLinkByUid { uid, .. }

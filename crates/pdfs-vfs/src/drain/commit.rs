@@ -137,6 +137,9 @@ impl<H: DrainHost> Drain<'_, H> {
             // (`Drain::queue_local_node_authorized`). Closed empty, it attached nothing
             // that would, and sat until the idle poll (`docs/BUGS.md` B192).
             if is_local_uid(&h.uid) {
+                if let Err(error) = self.db.create_due_now(&h.uid.to_string()) {
+                    warn!(uid = %h.uid, %error, "making the create of a closed file due failed");
+                }
                 self.wake();
             }
             return Ok(());
@@ -151,11 +154,6 @@ impl<H: DrainHost> Drain<'_, H> {
                 "access changed before the write could be queued",
             );
         })?;
-        // The handle is being retired either way, so any durability sidecar an
-        // `fsync` left has done its job: from here the bytes are tracked as a
-        // staged write and a queued op, and a sidecar outliving them would offer
-        // recovery a second, stale copy of the same write.
-        self.cache.clear_scratch_durable(&h.path);
         if is_local_uid(&h.uid) && !self.db.has_create_op(&h.uid.to_string()).unwrap_or(true) {
             // A create that landed since the handle last looked left no op
             // either. It moved the row to its uid in the same transaction, so
@@ -164,6 +162,7 @@ impl<H: DrainHost> Drain<'_, H> {
             if is_local_uid(&h.uid) {
                 debug!(uid = %h.uid, "local node was unlinked before creation; dropping revision");
                 let _ = std::fs::remove_file(&h.path);
+                self.cache.clear_scratch_durable(&h.path);
                 return Ok(());
             }
         }
@@ -223,7 +222,14 @@ impl<H: DrainHost> Drain<'_, H> {
             ),
         };
         let complete = meta.complete;
-        self.enqueue_staged_write(&h.uid, h.ino, &h.path, meta)?;
+        let queued = self.enqueue_staged_write(&h.uid, h.ino, &h.path, meta);
+        // The marker an `fsync` left goes once the bytes have, and not before:
+        // until they are in staging it is all that keeps them through a crash
+        // (`docs/BUGS.md` B384).
+        if !h.path.exists() {
+            self.cache.clear_scratch_durable(&h.path);
+        }
+        queued?;
         debug!(uid = %h.uid, len = h.len, complete, "queued revision upload");
         Ok(())
     }
@@ -420,6 +426,13 @@ impl<H: DrainHost> Drain<'_, H> {
                 error!(%uid, error = %e, "queueing upload failed");
                 QueueError::Io
             })?;
+            if self.take_back_deleted(&uid).map_err(|_| QueueError::Io)? {
+                debug!(%uid, "file was deleted while a write was being queued; dropped it");
+                if let Some(old) = superseded {
+                    self.cache.discard_staged(Path::new(&old));
+                }
+                return Ok(());
+            }
             self.writes
                 .pending
                 .lock()
@@ -433,18 +446,19 @@ impl<H: DrainHost> Drain<'_, H> {
         // Reflect the write in the tree straight away: `ls` must show the new
         // size and mtime even though the remote still holds the old revision.
         let now = pdfs_core::timestamp::now_secs();
-        let updated = {
-            let mut st = self.tree();
-            st.record_pending_write(ino, len, now)
-        };
         // The only record that the file is as long as the caller was told. If it
         // cannot be written the write did not fully take, and saying so beats
         // acknowledging a `close(2)` and then serving the old size — the bytes
-        // themselves are already staged and queued either way. Written out here
-        // rather than inside `State` so the commit does not hold the inode lock.
-        let recorded = match updated {
-            Some(node) => self.db.upsert_node(&node),
-            None => Ok(()),
+        // themselves are already staged and queued either way. Written after
+        // the lock goes, but in turn with the tree's other writes, so it cannot
+        // land after a rename's and take the name back (#320).
+        let mut st = self.tree();
+        let recorded = match st.record_pending_write(ino, len, now) {
+            Some(node) => st.finish_with(&node),
+            None => {
+                drop(st);
+                Ok(())
+            }
         };
         // Cached blobs and open readers describe the superseded revision. Reads
         // come from the staged blob until the op drains, so just drop them.

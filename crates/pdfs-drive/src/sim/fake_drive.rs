@@ -31,6 +31,10 @@
 //! - **A full account** ([`FakeDrive::set_quota`]) refusing uploads with
 //!   `InsufficientQuota`.
 //!
+//! A Drive can outlive the process ([`FakeDrive::on_disk`]): every change is
+//! written to a journal before anyone sees it, and the next process reads it
+//! back. That is what a run that kills its daemon needs.
+//!
 //! It also holds the account's computers, each with a root folder outside My
 //! files, so a simulated daemon can register its own and sync a local folder.
 //!
@@ -62,10 +66,11 @@ use proton_drive_rs::proton_sdk::ids::{
 };
 use proton_drive_rs::{
     AvailableNameTarget, Device as Computer, DeviceType, DriveEvent, DriveEventScopeId, Node,
-    NodeKind, NodeMoveItem, RevisionState, Thumbnail, ThumbnailType,
+    NodeKind, NodeMoveItem, Revision, RevisionState, Thumbnail, ThumbnailType,
 };
 use sha1::{Digest as _, Sha1};
 
+use super::journal::{Change, Journal};
 use super::rng::Rng;
 use crate::{DriveApi, NodeOutcomes, OutcomeStream, RevisionRead, RevisionUpload, SealedUpload};
 
@@ -78,24 +83,24 @@ const HISTORY: Duration = Duration::from_secs(120);
 
 /// What a file holds on the fake Drive.
 #[derive(Clone, Debug)]
-struct FileData {
-    media_type: String,
-    revision: String,
-    content: Arc<Vec<u8>>,
-    block_sizes: Vec<u64>,
+pub(super) struct FileData {
+    pub(super) media_type: String,
+    pub(super) revision: String,
+    pub(super) content: Arc<Vec<u8>>,
+    pub(super) block_sizes: Vec<u64>,
     /// Every revision the file has had, oldest first, the active one last.
-    revisions: Vec<(String, Arc<Vec<u8>>)>,
+    pub(super) revisions: Vec<(String, Arc<Vec<u8>>)>,
 }
 
 /// One node as Drive has it at one moment.
 #[derive(Clone, Debug)]
-struct Remote {
-    parent: Option<NodeUid>,
-    name: String,
-    trashed: bool,
-    created: i64,
-    modified: i64,
-    file: Option<FileData>,
+pub(super) struct Remote {
+    pub(super) parent: Option<NodeUid>,
+    pub(super) name: String,
+    pub(super) trashed: bool,
+    pub(super) created: i64,
+    pub(super) modified: i64,
+    pub(super) file: Option<FileData>,
 }
 
 /// One entry of the event log.
@@ -120,6 +125,8 @@ struct Server {
     /// The account's computers, oldest first, as `(name, type, root folder)`.
     /// [`Computer`] is not `Clone`, so each answer builds them afresh.
     devices: Vec<(String, DeviceType, NodeUid)>,
+    /// Where changes go first, for a Drive that outlives the process.
+    journal: Option<Journal>,
 }
 
 impl Server {
@@ -265,7 +272,13 @@ impl Server {
 
     /// Record a new version of `uid` and log the change.
     fn put(&mut self, uid: &NodeUid, remote: Option<Remote>) {
-        let now = Instant::now();
+        if let Some(journal) = &mut self.journal {
+            journal.append(uid, remote.as_ref());
+        }
+        self.apply(uid, remote, Instant::now());
+    }
+
+    fn apply(&mut self, uid: &NodeUid, remote: Option<Remote>, now: Instant) {
         let event_id = DriveEventId::from(format!("ev{}", self.events.len() + 1));
         let event = match &remote {
             Some(remote) => DriveEvent::NodeUpdated {
@@ -313,6 +326,16 @@ impl Server {
             ));
         }
         Ok(())
+    }
+
+    /// `uid`, a file just made, with the revision its upload sealed.
+    fn sealed(&self, uid: NodeUid) -> SealedUpload {
+        let file = self.current(&uid).and_then(|made| made.file.as_ref());
+        let revision_id = file.expect("just made").revision.clone();
+        SealedUpload {
+            node_uid: uid,
+            revision_id,
+        }
     }
 
     fn new_file(
@@ -384,6 +407,7 @@ impl FakeDrive {
             block_pattern: vec![pdfs_store::cache::BLOCK_SIZE],
             max_space: 1 << 40,
             devices: Vec::new(),
+            journal: None,
         };
         let now = now_secs();
         server.nodes.insert(
@@ -405,6 +429,44 @@ impl FakeDrive {
         })
     }
 
+    /// A Drive kept in the journal at `path`: what an earlier process left
+    /// there, and every change from now on. `changed` is called once a change
+    /// is in the journal and before the client that made it hears of it, with
+    /// the number of changes this process has made. A daemon that dies there
+    /// leaves a change Drive has and nobody knows of.
+    ///
+    /// Computers are not kept, so a daemon on such a Drive syncs no folders.
+    pub fn on_disk(
+        path: &std::path::Path,
+        changed: impl Fn(u64) + Send + 'static,
+    ) -> std::io::Result<Arc<Self>> {
+        let drive = Self::new();
+        let mut server = drive.server.lock();
+        for Change { uid, at, remote } in Journal::read(path)? {
+            let number = |id: &str, prefix| id.strip_prefix(prefix)?.parse::<u64>().ok();
+            let link = uid.link_id.to_string();
+            server.next_link = server.next_link.max(number(&link, "L").unwrap_or(0));
+            if let Some(file) = remote.as_ref().and_then(|remote| remote.file.as_ref()) {
+                let revision = number(&file.revision, "rev").unwrap_or(0);
+                server.next_revision = server.next_revision.max(revision);
+            }
+            server.apply(&uid, remote, at);
+        }
+        server.journal = Some(Journal::open(path, Box::new(changed))?);
+        drop(server);
+        Ok(drive)
+    }
+
+    /// The tree kept in the journal at `path`, as [`tree`](Self::tree) gives
+    /// it, for a process that only looks on.
+    pub fn tree_on_disk(path: &std::path::Path) -> std::io::Result<BTreeMap<String, Entry>> {
+        let drive = Self::new();
+        for Change { uid, at, remote } in Journal::read(path)? {
+            drive.server.lock().apply(&uid, remote, at);
+        }
+        Ok(drive.tree())
+    }
+
     /// A connection to this Drive for one simulated daemon.
     pub fn client(self: &Arc<Self>, seed: u64, faults: Faults) -> FakeClient {
         FakeClient(Arc::new(ClientInner {
@@ -417,13 +479,15 @@ impl FakeDrive {
             hold: Mutex::new(None),
             hold_answer: Mutex::new(None),
             hold_trash: Mutex::new(None),
-            hold_trash_answer: Mutex::new(None),
             hold_download: Mutex::new(None),
             thumbnails: Mutex::new(HashMap::new()),
             content_read: AtomicU64::new(0),
             hold_any_landing: AtomicBool::new(false),
+            hold_poll: Mutex::new(None),
+            hold_event: Mutex::new(None),
             hold_landing: Mutex::new(None),
             drop_after_create: AtomicBool::new(false),
+            drop_trash: AtomicBool::new(false),
             lose_create_reply: AtomicBool::new(false),
             hold_create_reply: Mutex::new(None),
             hold_create: Mutex::new(None),
@@ -522,6 +586,14 @@ impl FakeDrive {
             at = server.live_child_named(&at, name)?;
         }
         Some(at)
+    }
+
+    /// The media type Drive has for the file at `path`.
+    pub fn media_type(&self, path: &str) -> Option<String> {
+        let uid = self.lookup(path)?;
+        let server = self.server.lock();
+        let file = server.current(&uid)?.file.as_ref()?;
+        Some(file.media_type.clone())
     }
 
     /// Every change Drive has logged, oldest first.
@@ -730,13 +802,16 @@ struct ClientInner {
     hold_answer: Mutex<Option<Arc<HoldState>>>,
     /// The trash [`FakeClient::hold_next_trash`] is waiting for.
     hold_trash: Mutex<Option<Arc<HoldState>>>,
-    hold_trash_answer: Mutex<Option<Arc<HoldState>>>,
     /// The download [`FakeClient::hold_next_download`] is waiting for.
     hold_download: Mutex<Option<Arc<HoldState>>>,
     /// Thumbnails set by [`FakeClient::set_thumbnail`].
     thumbnails: Mutex<HashMap<NodeUid, Vec<u8>>>,
     /// File content bytes served, by downloads and ranged reads alike.
     content_read: AtomicU64,
+    /// The feed request [`FakeClient::hold_next_event_poll`] is waiting for.
+    hold_poll: Mutex<Option<Arc<HoldState>>>,
+    /// The event [`FakeClient::hold_next_event_of`] is waiting for.
+    hold_event: Mutex<Option<Arc<HoldState>>>,
     /// The landing [`FakeClient::hold_next_landing`] is waiting for.
     hold_landing: Mutex<Option<Arc<HoldState>>>,
     /// Set by [`FakeClient::hold_next_landing_of_any`]: hold whichever node
@@ -744,6 +819,8 @@ struct ClientInner {
     hold_any_landing: AtomicBool,
     /// Set by [`FakeClient::drop_link_after_next_create`].
     drop_after_create: AtomicBool,
+    /// Set by [`FakeClient::drop_next_trash`].
+    drop_trash: AtomicBool,
     /// Set by [`FakeClient::lose_reply_to_next_create`].
     lose_create_reply: AtomicBool,
     /// The create [`FakeClient::hold_reply_to_next_create`] is waiting for.
@@ -863,6 +940,11 @@ impl FakeClient {
         self.0.lose_create_reply.store(true, Ordering::SeqCst);
     }
 
+    /// Drop the next request to trash nodes before it reaches Drive.
+    pub fn drop_next_trash(&self) {
+        self.0.drop_trash.store(true, Ordering::SeqCst);
+    }
+
     /// Hold the next read of `uid` alone, before it reaches Drive, until the
     /// answer is dropped. Only one read is held at a time.
     pub fn hold_next_read(&self, uid: &NodeUid) -> Held {
@@ -885,6 +967,30 @@ impl FakeClient {
             released: AtomicBool::new(false),
         });
         *self.0.hold_answer.lock() = Some(state.clone());
+        Held(state)
+    }
+
+    /// Hold the next request to the event feed, before it reaches Drive, until
+    /// the answer is dropped.
+    pub fn hold_next_event_poll(&self) -> Held {
+        let state = Arc::new(HoldState {
+            uid: NodeUid::new(VolumeId::from(VOLUME), LinkId::from("events")),
+            reached: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        });
+        *self.0.hold_poll.lock() = Some(state.clone());
+        Held(state)
+    }
+
+    /// Hold the next event about `uid` before the client applies it, until the
+    /// answer is dropped.
+    pub fn hold_next_event_of(&self, uid: &NodeUid) -> Held {
+        let state = Arc::new(HoldState {
+            uid: uid.clone(),
+            reached: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        });
+        *self.0.hold_event.lock() = Some(state.clone());
         Held(state)
     }
 
@@ -934,18 +1040,6 @@ impl FakeClient {
             released: AtomicBool::new(false),
         });
         *self.0.hold_trash.lock() = Some(state.clone());
-        Held(state)
-    }
-
-    /// Trash `uid` on Drive at its next trash, then hold the answer until it
-    /// is dropped, as a slow link does.
-    pub fn hold_answer_to_next_trash(&self, uid: &NodeUid) -> Held {
-        let state = Arc::new(HoldState {
-            uid: uid.clone(),
-            reached: AtomicBool::new(false),
-            released: AtomicBool::new(false),
-        });
-        *self.0.hold_trash_answer.lock() = Some(state.clone());
         Held(state)
     }
 
@@ -1085,7 +1179,7 @@ impl FakeClient {
 
     /// The answer to a file create that `made` the node or failed: dropped,
     /// held or lost as the test asked, for an empty file as for any other.
-    async fn answer_create(&self, made: Result<NodeUid>) -> Result<NodeUid> {
+    async fn answer_create(&self, made: Result<SealedUpload>) -> Result<SealedUpload> {
         if made.is_ok() && self.0.drop_after_create.swap(false, Ordering::SeqCst) {
             self.set_online(false);
         }
@@ -1200,6 +1294,7 @@ impl FakeClient {
         uid: &NodeUid,
         new_parent: Option<&NodeUid>,
         new_name: Option<&str>,
+        new_media_type: Option<&str>,
     ) -> Result<()> {
         let original = self.original(server, uid);
         let Some(mut remote) = server.current(uid).cloned() else {
@@ -1245,6 +1340,9 @@ impl FakeClient {
         remote.parent = parent;
         remote.name = name;
         remote.modified = now_secs();
+        if let (Some(file), Some(media_type)) = (&mut remote.file, new_media_type) {
+            file.media_type = media_type.to_owned();
+        }
         server.put(uid, Some(remote));
         Ok(())
     }
@@ -1317,6 +1415,82 @@ fn delete_one(server: &mut Server, uid: &NodeUid) -> Result<()> {
     }
     server.put(uid, None);
     Ok(())
+}
+
+impl FakeClient {
+    /// Make a new revision of `file_uid`. With `expected`, only while that is
+    /// the file's revision: Drive is told which one the new revision replaces
+    /// and refuses it when another was committed since.
+    async fn commit_revision(
+        &self,
+        file_uid: &NodeUid,
+        expected: Option<&str>,
+        reader: &mut (dyn Read + Send),
+        last_modification_time: Option<i64>,
+    ) -> Result<RevisionUpload> {
+        let content = Arc::new(read_all(reader)?);
+        let held = {
+            let mut hold = self.0.hold_revision.lock();
+            if hold.as_ref().is_some_and(|state| state.uid == *file_uid) {
+                hold.take()
+            } else {
+                None
+            }
+        };
+        if let Some(state) = held {
+            wait_until_released(&state).await;
+        }
+        let revision_id = self
+            .request(true, |server| {
+                let Some(mut remote) = server.current(file_uid).cloned() else {
+                    return Err(api(ResponseCode::DoesNotExist, "file not found"));
+                };
+                if remote.file.is_none() {
+                    return Err(api(ResponseCode::InvalidRequirements, "not a file"));
+                }
+                if expected.is_some_and(|expected| {
+                    remote.file.as_ref().map(|file| file.revision.as_str()) != Some(expected)
+                }) {
+                    return Ok(None);
+                }
+                // As the SDK does from the link it reads first (proton-drive-rs
+                // 0.15.7): a document's content is no revision of file bytes.
+                if remote
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| proton_drive_rs::is_proton_document(&file.media_type))
+                {
+                    return Err(ProtonError::invalid_operation(
+                        "this is a Proton Docs document; edit it in the browser",
+                    ));
+                }
+                server.make_room(content.len())?;
+                let revision = server.mint_revision();
+                let blocks = server.blocks_of(content.len() as u64);
+                let file = remote.file.as_mut().expect("checked above");
+                file.revisions.push((revision.clone(), content.clone()));
+                file.revision = revision.clone();
+                file.content = content;
+                file.block_sizes = blocks;
+                remote.modified = last_modification_time.unwrap_or_else(now_secs);
+                server.put(file_uid, Some(remote));
+                Ok(Some(revision))
+            })
+            .await?;
+        let Some(revision_id) = revision_id else {
+            return Ok(RevisionUpload::Moved);
+        };
+        if self.0.lose_revision_reply.swap(false, Ordering::SeqCst) {
+            return Err(no_answer());
+        }
+        if self.0.lose_revision_read_back.swap(false, Ordering::SeqCst) {
+            *self.0.lose_read.lock() = Some(file_uid.clone());
+        }
+        Ok(RevisionUpload::Sealed(SealedUpload {
+            node_uid: file_uid.clone(),
+            revision_id,
+        }))
+    }
 }
 
 #[async_trait]
@@ -1466,6 +1640,10 @@ impl DriveApi for FakeClient {
         _scope: &DriveEventScopeId,
         cursor: Option<&DriveEventId>,
     ) -> Result<Vec<DriveEvent>> {
+        let held = self.0.hold_poll.lock().take();
+        if let Some(state) = held {
+            wait_until_released(&state).await;
+        }
         let faults = self.0.faults.lock().clone();
         let mut events = self
             .request(false, |server| {
@@ -1508,13 +1686,25 @@ impl DriveApi for FakeClient {
     }
 
     async fn invalidate_caches_for_event(&self, event: &DriveEvent) -> Result<()> {
+        if let DriveEvent::NodeUpdated { node_uid, .. } = event {
+            let held = self
+                .0
+                .hold_event
+                .lock()
+                .take_if(|held| held.uid == *node_uid);
+            if let Some(state) = held {
+                wait_until_released(&state).await;
+            }
+        }
         let mut cache = self.0.entity_cache.lock();
         match event {
             DriveEvent::NodeUpdated { node_uid, .. } | DriveEvent::NodeDeleted { node_uid, .. } => {
                 cache.remove(node_uid);
             }
             DriveEvent::ContinuityLost { .. } | DriveEvent::ScopeAccessLost { .. } => cache.clear(),
-            DriveEvent::CursorAdvanced { .. } | DriveEvent::SharedWithMeUpdated { .. } => {}
+            DriveEvent::CursorAdvanced { .. }
+            | DriveEvent::SharedWithMeUpdated { .. }
+            | DriveEvent::ExternalInvitationsConvertible { .. } => {}
         }
         Ok(())
     }
@@ -1566,10 +1756,12 @@ impl DriveApi for FakeClient {
     ) -> Result<NodeUid> {
         let made = self
             .request(true, |server| {
-                server.new_file(parent_uid, name, media_type, contents.to_vec(), None)
+                let made =
+                    server.new_file(parent_uid, name, media_type, contents.to_vec(), None)?;
+                Ok(server.sealed(made))
             })
             .await;
-        self.answer_create(made).await
+        self.answer_create(made).await.map(|sealed| sealed.node_uid)
     }
 
     async fn upload_file_from_dyn(
@@ -1582,7 +1774,7 @@ impl DriveApi for FakeClient {
         _thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
         _aead: bool,
-    ) -> Result<NodeUid> {
+    ) -> Result<SealedUpload> {
         let content = read_all(reader)?;
         let held = self.0.hold_create.lock().take();
         if let Some(state) = held {
@@ -1590,13 +1782,14 @@ impl DriveApi for FakeClient {
         }
         let made = self
             .request(true, |server| {
-                server.new_file(
+                let made = server.new_file(
                     parent_uid,
                     name,
                     media_type,
                     content,
                     last_modification_time,
-                )
+                )?;
+                Ok(server.sealed(made))
             })
             .await;
         self.answer_create(made).await
@@ -1612,7 +1805,7 @@ impl DriveApi for FakeClient {
         thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
         aead: bool,
-    ) -> Result<NodeUid> {
+    ) -> Result<SealedUpload> {
         // The fake Drive keeps no drafts, so there is never one to replace.
         self.upload_file_from_dyn(
             parent_uid,
@@ -1634,46 +1827,14 @@ impl DriveApi for FakeClient {
         _intended_size: i64,
         _thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
-    ) -> Result<()> {
-        let content = Arc::new(read_all(reader)?);
-        let held = {
-            let mut hold = self.0.hold_revision.lock();
-            if hold.as_ref().is_some_and(|state| state.uid == *file_uid) {
-                hold.take()
-            } else {
-                None
-            }
-        };
-        if let Some(state) = held {
-            wait_until_released(&state).await;
+    ) -> Result<SealedUpload> {
+        match self
+            .commit_revision(file_uid, None, reader, last_modification_time)
+            .await?
+        {
+            RevisionUpload::Sealed(sealed) => Ok(sealed),
+            refused => unreachable!("no revision was expected: {refused:?}"),
         }
-        self.request(true, |server| {
-            let Some(mut remote) = server.current(file_uid).cloned() else {
-                return Err(api(ResponseCode::DoesNotExist, "file not found"));
-            };
-            if remote.file.is_none() {
-                return Err(api(ResponseCode::InvalidRequirements, "not a file"));
-            }
-            server.make_room(content.len())?;
-            let revision = server.mint_revision();
-            let blocks = server.blocks_of(content.len() as u64);
-            let file = remote.file.as_mut().expect("checked above");
-            file.revisions.push((revision.clone(), content.clone()));
-            file.revision = revision;
-            file.content = content;
-            file.block_sizes = blocks;
-            remote.modified = last_modification_time.unwrap_or_else(now_secs);
-            server.put(file_uid, Some(remote));
-            Ok(())
-        })
-        .await?;
-        if self.0.lose_revision_reply.swap(false, Ordering::SeqCst) {
-            return Err(no_answer());
-        }
-        if self.0.lose_revision_read_back.swap(false, Ordering::SeqCst) {
-            *self.0.lose_read.lock() = Some(file_uid.clone());
-        }
-        Ok(())
     }
 
     async fn upload_new_revision_over_dyn(
@@ -1681,8 +1842,8 @@ impl DriveApi for FakeClient {
         file_uid: &NodeUid,
         expected: &str,
         reader: &mut (dyn Read + Send),
-        intended_size: i64,
-        thumbnails: Vec<Thumbnail>,
+        _intended_size: i64,
+        _thumbnails: Vec<Thumbnail>,
         last_modification_time: Option<i64>,
     ) -> Result<RevisionUpload> {
         // The SDK reads the file's link for its keys and checks the revision
@@ -1705,26 +1866,8 @@ impl DriveApi for FakeClient {
             }
             Some(_) => {}
         }
-        self.upload_new_revision_from_dyn(
-            file_uid,
-            reader,
-            intended_size,
-            thumbnails,
-            last_modification_time,
-        )
-        .await?;
-        let revision_id = self
-            .0
-            .drive
-            .server
-            .lock()
-            .current(file_uid)
-            .and_then(|remote| remote.file.as_ref().map(|file| file.revision.clone()))
-            .unwrap_or_default();
-        Ok(RevisionUpload::Sealed(SealedUpload {
-            node_uid: file_uid.clone(),
-            revision_id,
-        }))
+        self.commit_revision(file_uid, Some(expected), reader, last_modification_time)
+            .await
     }
 
     async fn open_revision(&self, uid: &NodeUid) -> Result<Arc<dyn RevisionRead>> {
@@ -1798,21 +1941,110 @@ impl DriveApi for FakeClient {
         writer.write_all(&content).map_err(io_error)
     }
 
+    async fn enumerate_revisions(&self, file_uid: &NodeUid) -> Result<Vec<Revision>> {
+        self.request(false, |server| {
+            let remote = server
+                .current(file_uid)
+                .ok_or_else(|| api(ResponseCode::DoesNotExist, "file not found"))?;
+            let file = remote
+                .file
+                .as_ref()
+                .ok_or_else(|| api(ResponseCode::InvalidRequirements, "not a file"))?;
+            Ok(file
+                .revisions
+                .iter()
+                .rev()
+                .map(|(id, content)| Revision {
+                    file_uid: file_uid.clone(),
+                    revision_id: id.clone(),
+                    state: if *id == file.revision {
+                        RevisionState::Active
+                    } else {
+                        RevisionState::Superseded
+                    },
+                    creation_time: remote.modified,
+                    size_on_storage: content.len() as i64,
+                    claimed_size: Some(content.len() as i64),
+                    claimed_modification_time: None,
+                    claimed_sha1: None,
+                    signature_email: None,
+                    has_thumbnails: false,
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// As on Drive, a new revision with the old content, and the one that was
+    /// active stays in the history.
+    async fn restore_revision(&self, file_uid: &NodeUid, revision_id: &str) -> Result<()> {
+        self.request(true, |server| {
+            let mut remote = server
+                .current(file_uid)
+                .cloned()
+                .ok_or_else(|| api(ResponseCode::DoesNotExist, "file not found"))?;
+            let content = remote
+                .file
+                .as_ref()
+                .and_then(|file| file.revisions.iter().find(|(id, _)| id == revision_id))
+                .map(|(_, content)| content.clone())
+                .ok_or_else(|| api(ResponseCode::DoesNotExist, "revision not found"))?;
+            let revision = server.mint_revision();
+            let blocks = server.blocks_of(content.len() as u64);
+            let file = remote.file.as_mut().expect("it has a revision");
+            file.revisions.push((revision.clone(), content.clone()));
+            file.revision = revision;
+            file.content = content;
+            file.block_sizes = blocks;
+            remote.modified = now_secs();
+            server.put(file_uid, Some(remote));
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_revision(&self, file_uid: &NodeUid, revision_id: &str) -> Result<()> {
+        self.request(true, |server| {
+            let mut remote = server
+                .current(file_uid)
+                .cloned()
+                .ok_or_else(|| api(ResponseCode::DoesNotExist, "file not found"))?;
+            let file = remote
+                .file
+                .as_mut()
+                .ok_or_else(|| api(ResponseCode::InvalidRequirements, "not a file"))?;
+            if file.revision == revision_id {
+                return Err(api(
+                    ResponseCode::InvalidRequirements,
+                    "the active revision cannot be deleted",
+                ));
+            }
+            let before = file.revisions.len();
+            file.revisions.retain(|(id, _)| id != revision_id);
+            if file.revisions.len() == before {
+                return Err(api(ResponseCode::DoesNotExist, "revision not found"));
+            }
+            server.put(file_uid, Some(remote));
+            Ok(())
+        })
+        .await
+    }
+
     async fn rename_node(
         &self,
         uid: &NodeUid,
         new_name: &str,
-        _new_media_type: Option<&str>,
+        new_media_type: Option<&str>,
     ) -> Result<()> {
         self.request(true, |server| {
-            self.rename_or_move(server, uid, None, Some(new_name))
+            self.rename_or_move(server, uid, None, Some(new_name), new_media_type)
         })
         .await
     }
 
     async fn move_node(&self, uid: &NodeUid, new_parent: &NodeUid) -> Result<()> {
         self.request(true, |server| {
-            self.rename_or_move(server, uid, Some(new_parent), None)
+            self.rename_or_move(server, uid, Some(new_parent), None, None)
         })
         .await
     }
@@ -1888,6 +2120,7 @@ impl DriveApi for FakeClient {
                                 &item.uid,
                                 Some(&new_parent),
                                 item.target_name.as_deref(),
+                                item.new_media_type.as_deref(),
                             );
                             (item.uid.clone(), outcome)
                         })
@@ -1901,9 +2134,10 @@ impl DriveApi for FakeClient {
 
     async fn trash_nodes(&self, uids: &[NodeUid]) -> Result<NodeOutcomes> {
         self.wait_if_held(&self.0.hold_trash, uids).await;
-        let trashed = self.batch(uids, trash_one).await;
-        self.wait_if_held(&self.0.hold_trash_answer, uids).await;
-        trashed
+        if self.0.drop_trash.swap(false, Ordering::SeqCst) {
+            return Err(no_answer());
+        }
+        self.batch(uids, trash_one).await
     }
 
     async fn restore_nodes(&self, uids: &[NodeUid]) -> Result<NodeOutcomes> {
@@ -1973,6 +2207,7 @@ impl DriveApi for FakeClient {
 
     async fn create_device(&self, name: &str, device_type: DeviceType) -> Result<Computer> {
         self.request(true, |server| {
+            assert!(server.journal.is_none(), "a journal keeps no computers");
             // A device root has no parent: like on Drive, it is not in My files.
             // It is listed at once, as the My files root is: the listing lag is
             // about children appearing, and the daemon lists the new root next.

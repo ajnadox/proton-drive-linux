@@ -57,18 +57,16 @@ use futures::StreamExt as _;
 use pdfs_core::batch;
 use pdfs_core::config::{AppDirs, SweepMode};
 use pdfs_core::control::{
-    ActivityEntry, ActivityKind, DirEntry, ErrorKind, LocalHit, PhotoKind, PublicLinkInfo,
-    SearchFilters, SearchHit, SearchSource, SyncFolderInfo, SyncIssue, SyncProgress, Topic,
-    TransferDirection,
+    ActivityEntry, ActivityKind, DirEntry, ErrorKind, PhotoKind, SyncFolderInfo, SyncIssue,
+    SyncProgress, Topic, TransferDirection,
 };
 use pdfs_core::localindex;
-use pdfs_core::search::relevance_score;
 use pdfs_core::syncignore::is_transient_name;
 use pdfs_core::{Access, CoreError, CoreResult, access_for, perm_bits};
 use pdfs_store::cache::{BLOCK_SIZE, ContentCache, StagedWrite};
 use pdfs_store::db::{
     Db, OP_CREATE, OP_MKDIR, OP_RENAME, OP_REVISION, OP_TRASH, PendingOp, PublishedSharedRoot,
-    StoredNode, StoredSyncFolder, StoredTrash,
+    StoredNode, StoredSyncFolder,
 };
 use proton_drive_rs::proton_sdk::api::ResponseCode;
 use proton_drive_rs::proton_sdk::error::ProtonError;
@@ -76,10 +74,11 @@ use proton_drive_rs::proton_sdk::error::ProtonError;
 use proton_drive_rs::proton_sdk::ids::LinkId;
 use proton_drive_rs::proton_sdk::ids::{DriveEventId, NodeUid, ShareId, VolumeId};
 use proton_drive_rs::{
-    AvailableNameTarget, DriveEvent, DriveEventScopeId, MemberRole, Node, NodeKind, NodeMoveItem,
-    ProtonDriveClient, ProtonPhotosClient, SharedWithMeItem, ThumbnailType, TrashedNode,
+    AvailableNameTarget, DriveEvent, DriveEventScopeId, Node, NodeKind, NodeMoveItem,
+    ProtonDriveClient, ProtonPhotosClient, SharedWithMeItem, ThumbnailType,
 };
 
+mod account;
 mod activity;
 mod attach;
 mod background;
@@ -129,7 +128,6 @@ mod revisions;
 mod search;
 mod services;
 mod shared;
-mod sharing;
 mod sizes;
 mod sleep;
 mod trash;
@@ -151,7 +149,8 @@ pub(crate) use mount::is_stale_mount;
 pub use mount::prepare_mountpoint;
 pub use mount::{MountOptions, MountOutcome, mount};
 use mount::{
-    SecondaryInsertRejection, SecondaryMount, clear_stale_mount, fuse_connection_id, spawn_session,
+    SecondaryInsertRejection, SecondaryMount, clear_stale_mount, end_hung_mount,
+    fuse_connection_id, spawn_session,
 };
 #[cfg(test)]
 use pdfs_vfs::open::copy_pending_for_truncate;
@@ -253,38 +252,15 @@ const TIMELINE_TTL: Duration = Duration::from_secs(60);
 /// 150 because that is the SDK's own `MAX_BATCH_COUNT`: a larger chunk is split
 /// there anyway, into one full request and a ragged tail.
 const TIMELINE_ENRICH_CHUNK: usize = 150;
-/// The same, for the persisted trash listing. Shorter, because the trash is the
-/// one listing a user changes and then immediately looks at — though our own
-/// mutations also invalidate it outright, so this only covers other clients.
-const TRASH_TTL: Duration = Duration::from_secs(60);
-/// Shared roots and foreign-volume folders have no event manager. Revalidate
-/// them on access while online; stale persisted listings remain usable offline.
+/// The smallest chunk the timeline refresh shrinks to when metadata requests
+/// run out of time (#347).
+const TIMELINE_ENRICH_MIN_CHUNK: usize = 10;
+/// The longest pause between failed background timeline refreshes.
+const TIMELINE_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+/// Foreign-volume folders have no event feed. Revalidate them on access while
+/// online; stale persisted listings remain usable offline. The list of shared
+/// roots too, unless the account feed reports its changes ([`account`]).
 const SHARED_LISTING_TTL: Duration = Duration::from_secs(60);
-/// How many trashed nodes are materialized per
-/// [`ProtonDriveClient::enumerate_nodes`] call, and persisted as a batch. The
-/// trash of an account that has been through a conflict storm runs to thousands
-/// of nodes, each costing an S2K unlock, so a single all-or-nothing call can
-/// take minutes and lose everything it decrypted if it fails. Same value as the
-/// SDK's own `MAX_BATCH_COUNT`: one chunk is exactly one request.
-const TRASH_MATERIALIZE_CHUNK: usize = 150;
-/// How long a `ListTrash` request waits for a first-ever refresh before
-/// answering with whatever has materialized so far.
-///
-/// The refresh keeps running in the background either way — this bounds the
-/// *reply*, not the work. It has to stay well under the front-ends' 120 s
-/// control-socket read timeout (`pdfs_core::control`), because a request that
-/// outlives that timeout is a hang from the user's side: the client gives up,
-/// the user asks again, and the daemon accumulates another refresh.
-const TRASH_FIRST_WAIT: Duration = Duration::from_secs(20);
-/// How long one server call of a trash refresh may take before the refresh
-/// gives up.
-///
-/// Refreshes are single-flight, so a call that never returns wedges the trash
-/// listing for the life of the daemon: every later request joins the stuck
-/// refresh, times out, and answers with the listing from before it. That hid
-/// a just-trashed folder from a permanent delete for as long as the daemon ran
-/// (`docs/BUGS.md` B103). One call is one request, so this is generous.
-const TRASH_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// `sync_state` keys for the freshness stamps of the two persisted listings, and
 /// for whether the account has a photos volume at all (so an account without one
@@ -296,13 +272,6 @@ const PHOTOS_AVAILABLE: &str = "photos_available";
 /// their own endpoints, and an album is only fetched when it is opened.
 const ALBUMS_SYNCED_MS: &str = "albums_synced_ms";
 const ALBUM_SYNCED_PREFIX: &str = "album_synced_ms:";
-use pdfs_vfs::drain::TRASH_SYNCED_MS;
-/// Set when a trash refresh finishes and cleared when one starts, so it is only
-/// present while the stored listing is the whole trash as of some moment. A node
-/// that a refresh finds and that listing lacks went to the trash since then; one
-/// found after an interrupted refresh may have been there all along. Unlike
-/// [`TRASH_SYNCED_MS`], our own mutations leave it alone.
-const TRASH_COMPLETE_MS: &str = "trash_complete_ms";
 const SHARED_WITH_ME_NAME: &str = "shared_with_me_name";
 const SHARED_WITH_ME_SYNCED_MS: &str = "shared_with_me_synced_ms";
 const SHARED_FOLDER_SYNCED_PREFIX: &str = "shared_folder_synced_ms:";
@@ -450,38 +419,6 @@ impl pdfs_vfs::namespace::NamespaceHost for Core {
         }
     }
 
-    fn sends_inline(&self) -> bool {
-        Core::sends_inline(self)
-    }
-
-    fn mint(&self, parent_uid: &NodeUid, name: &str, folder: bool) -> Result<Option<Node>, Errno> {
-        // A file starts empty on Drive so it has a real uid at once; what is
-        // written into it is sealed as a new revision on close.
-        let minted = if folder {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .ok();
-            self.block_on_bounded(self.drive.create_folder(parent_uid, name, now))
-        } else {
-            self.block_on_bounded(self.drive.upload_file(
-                parent_uid,
-                name,
-                media_type_for(name),
-                b"",
-            ))
-        };
-        let what = if folder { "mkdir" } else { "create" };
-        match minted {
-            Ok(new_uid) => Ok(self.fetch_minted_node(&new_uid, name)),
-            Err(e) if self.lost_link(&e, what) => Ok(None),
-            Err(e) => {
-                error!(%parent_uid, name, error = %e, "{what} failed on Drive");
-                Err(Errno::EIO)
-            }
-        }
-    }
-
     fn queue_create(
         &self,
         parent_uid: &NodeUid,
@@ -508,27 +445,8 @@ impl pdfs_vfs::namespace::NamespaceHost for Core {
         self.landed_row_uid(ino)
     }
 
-    fn has_pending_moves_out_of(&self, uid: &NodeUid) -> Result<bool, Errno> {
-        Core::has_pending_moves_out_of(self, uid)
-    }
-
     fn queue_trash(&self, uid: &NodeUid, name: &str, open: bool) -> Result<(), Errno> {
         Core::queue_trash(self, uid, name, open)
-    }
-
-    fn trash_remote(&self, uid: &NodeUid, name: &str) -> Result<bool, Errno> {
-        match self
-            .block_on_bounded(self.drive.trash_nodes(std::slice::from_ref(uid)))
-            .and_then(batch::into_unit)
-        {
-            Ok(()) => Ok(true),
-            Err(e) if self.lost_link(&e, "trash") => Ok(false),
-            Err(e) => {
-                error!(%uid, error = %e, "trash failed");
-                self.log_activity(ActivityKind::Trash, name, e.to_string(), false);
-                Err(Errno::EIO)
-            }
-        }
     }
 
     fn remove_replaced(&self, ino: u64, uid: &NodeUid, name: &str) -> Result<(), Errno> {
@@ -571,40 +489,8 @@ impl pdfs_vfs::namespace::NamespaceHost for Core {
         }
     }
 
-    fn rename_remote(
-        &self,
-        uid: &NodeUid,
-        new_parent: Option<&NodeUid>,
-        new_name: Option<&str>,
-    ) -> Result<bool, Errno> {
-        let renamed = match (new_parent, new_name) {
-            (Some(parent), name) => self.move_rename_remote(uid, parent, name),
-            (None, Some(name)) => Core::rename_remote(self, uid, name),
-            (None, None) => Ok(()),
-        };
-        match renamed {
-            Ok(()) => Ok(true),
-            Err(e) if self.lost_link(&e, "rename") => Ok(false),
-            Err(e) => {
-                error!(%uid, error = %e, "rename failed");
-                Err(Errno::EIO)
-            }
-        }
-    }
-
     fn wake_drain(&self) {
         Core::wake_drain(self);
-    }
-
-    fn trashed(&self, uid: &NodeUid, name: &str, open: bool) {
-        if !open {
-            self.evict_reader(uid);
-        }
-        self.invalidate_trash();
-        // Every other trash site records itself; this one did not, which made a
-        // file found in the trash impossible to attribute after the fact — the
-        // activity log was the only record and it showed nothing (`docs/BUGS.md` B2).
-        self.log_activity(ActivityKind::Trash, name, "trashed from the mount", true);
     }
 }
 
@@ -626,7 +512,6 @@ impl Core {
             self.state.clone(),
             self.db.clone(),
             self.cache.clone(),
-            self.writes.clone(),
             self.clone(),
         ))
     }
@@ -729,32 +614,6 @@ struct VirtualRootPlan {
     visible: bool,
 }
 
-/// The sync folders a search hit can be opened through, as
-/// (Drive-relative root path, local directory) pairs.
-///
-/// Built once per search by [`Core::search_roots`]; resolving a hit against it
-/// is string arithmetic over the paths the index already carries, with no
-/// further queries.
-struct SearchRoots {
-    roots: Vec<(String, PathBuf)>,
-}
-
-impl SearchRoots {
-    /// The absolute local path for a hit at Drive-relative `path`, through the
-    /// most specific root covering it. A node can sit below several configured
-    /// roots, so the one leaving the shortest descendant path wins.
-    fn resolve(&self, path: &str) -> Option<String> {
-        self.roots
-            .iter()
-            .filter_map(|(root, local)| {
-                let relative = relative_to(root, path)?;
-                Some((relative.split('/').count(), local.join(relative)))
-            })
-            .min_by_key(|(depth, _)| *depth)
-            .map(|(_, path)| path.to_string_lossy().into_owned())
-    }
-}
-
 /// Negative thumbnail knowledge has two different authorities. A remote miss
 /// only says Proton has no thumbnail to download; it must never suppress local
 /// generation. A local miss says this exact file revision was successfully
@@ -792,19 +651,6 @@ impl ThumbnailMissCaches {
         }
         map.insert(key, tag);
     }
-}
-
-/// `path` expressed relative to `root`, or `None` if it is not below it. The
-/// root itself resolves to the empty path; an empty root is the mount itself
-/// and covers everything.
-fn relative_to<'a>(root: &str, path: &'a str) -> Option<&'a str> {
-    if root.is_empty() {
-        return Some(path);
-    }
-    if path == root {
-        return Some("");
-    }
-    path.strip_prefix(root)?.strip_prefix('/')
 }
 
 #[derive(Clone)]
@@ -874,14 +720,10 @@ struct Core {
     services: pdfs_core::lifecycle::ServiceBoard,
     /// Whether a trash refresh is running, and the wake-up for requests waiting
     /// on its progress.
-    trash_jobs: trash::TrashState,
+    trash_jobs: pdfs_vfs::trash::TrashState,
     /// What the conflict sweep may do, and the copies it already checked this
     /// run.
     sweep: sweep::SweepState,
-    /// A mkdir, create, rename or delete through the mount is recorded and
-    /// queued, and the drain sends it; the syscall never waits for Drive. Off,
-    /// they go to Drive inline while online, as before 3.0.
-    local_first: bool,
     /// What the Photos and thumbnail jobs are doing right now. See
     /// [`photos::PhotoJobs`].
     photo_jobs: photos::PhotoJobs,
@@ -889,8 +731,8 @@ struct Core {
     /// of it is running.
     quota: quota::QuotaCache,
     /// Sharing, public links, invitations and bookmarks. See
-    /// [`sharing::Sharing`].
-    sharing: sharing::Sharing,
+    /// [`pdfs_vfs::sharing::Sharing`].
+    sharing: pdfs_vfs::sharing::Sharing,
     /// Database maintenance that has been moved off the request thread.
     ///
     /// `VACUUM` and a deep `integrity_check` both hold the single connection for
@@ -1788,45 +1630,12 @@ fn resolve_anywhere_with(
     )))
 }
 
-/// Map a [`MemberRole`] to its wire string.
-fn role_to_str(role: MemberRole) -> &'static str {
-    match role {
-        MemberRole::Viewer => "viewer",
-        MemberRole::Editor => "editor",
-        MemberRole::Admin => "admin",
-        MemberRole::Inherited => "inherited",
-    }
-}
-
-/// Parse a wire role string into a [`MemberRole`]. "inherited" is read-only and
-/// rejected here, since it cannot be sent when inviting or updating.
-fn role_from_str(role: &str) -> CoreResult<MemberRole> {
-    match role.to_lowercase().as_str() {
-        "viewer" => Ok(MemberRole::Viewer),
-        "editor" => Ok(MemberRole::Editor),
-        "admin" => Ok(MemberRole::Admin),
-        other => Err(CoreError::invalid(format!("invalid role: {other}"))),
-    }
-}
-
 /// Map a device type to a display string.
 fn device_type_str(t: proton_drive_rs::DeviceType) -> &'static str {
     match t {
         proton_drive_rs::DeviceType::Windows => "Windows",
         proton_drive_rs::DeviceType::MacOs => "MacOs",
         proton_drive_rs::DeviceType::Linux => "Linux",
-    }
-}
-
-/// Convert an SDK [`PublicLink`](proton_drive_rs::PublicLink) into the wire form.
-fn public_link_info(link: proton_drive_rs::PublicLink) -> PublicLinkInfo {
-    PublicLinkInfo {
-        id: link.public_link_id,
-        url: link.url,
-        role: role_to_str(link.role).to_string(),
-        expires: link.expiration_time,
-        has_password: link.has_custom_password,
-        created: link.creation_time,
     }
 }
 
@@ -1866,6 +1675,12 @@ fn api_code(e: &(dyn std::error::Error + 'static)) -> Option<ResponseCode> {
 /// How often [`Core::ensure_children`] takes a listing that changed while it
 /// was being published.
 const LISTING_ATTEMPTS: usize = 4;
+
+/// How often [`Core::listed`] takes a listing that was dropped before it was
+/// read. Each attempt but the first needs a drop of its own in the moment
+/// between publishing the listing and reading it, so this only ends the
+/// request if something drops the listing without pause.
+const LISTING_READ_ATTEMPTS: usize = 16;
 
 /// How often a rename or move that Drive calls out of date is retried, and how
 /// long apart.
@@ -1953,19 +1768,6 @@ fn sync_folder_info(
         progress,
         paused,
     }
-}
-
-/// `call`, failed with a remote error once it has run for
-/// [`TRASH_CALL_TIMEOUT`].
-async fn within_trash_call<T>(what: &str, call: impl Future<Output = T>) -> CoreResult<T> {
-    tokio::time::timeout(TRASH_CALL_TIMEOUT, call)
-        .await
-        .map_err(|_| {
-            CoreError::new(
-                ErrorKind::Remote,
-                format!("{what}: no answer within {}s", TRASH_CALL_TIMEOUT.as_secs()),
-            )
-        })
 }
 
 /// `"1 file"` / `"3 files"` — a count with a correctly pluralised noun, for
@@ -2090,7 +1892,6 @@ mod local_uid_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::trash::{expand_restore, first_seen_in_trash};
     use super::{
         Access, AccessFlags, Errno, HashMap, PendingRevision, RootListingSnapshot, ShareId,
         SharedWithMeItem, StateRegistry, VirtualRootPlan, accepted_share_provenance,
@@ -2150,112 +1951,6 @@ mod tests {
         // SAFETY: both pointers are valid for the call and nothing keeps them.
         let rc = unsafe { libc::utimes(c_path.as_ptr(), times.as_ptr()) };
         assert_eq!(rc, 0, "utimes: {}", std::io::Error::last_os_error());
-    }
-
-    /// `(uid, parent)` pairs in the shape [`Db::trash_parents`] returns.
-    fn relations(pairs: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
-        pairs
-            .iter()
-            .map(|(uid, parent)| (uid.to_string(), parent.map(str::to_string)))
-            .collect()
-    }
-
-    fn uids(values: &[&str]) -> Vec<String> {
-        values.iter().map(|v| v.to_string()).collect()
-    }
-
-    /// Restoring a folder brings back what was trashed inside it, and the folder
-    /// goes first: the server has nowhere to put a child whose parent is trashed.
-    #[test]
-    fn restoring_a_folder_restores_its_trashed_contents_parents_first() {
-        let trash = relations(&[
-            ("dir", Some("live")),
-            ("file", Some("dir")),
-            ("deep", Some("sub")),
-            ("sub", Some("dir")),
-        ]);
-        assert_eq!(
-            expand_restore(&uids(&["dir"]), &trash),
-            vec![
-                vec!["dir".to_string()],
-                vec!["file".to_string(), "sub".to_string()],
-                vec!["deep".to_string()],
-            ]
-        );
-    }
-
-    /// Restoring a file inside a trashed folder restores the folder too —
-    /// otherwise the file comes back somewhere the user cannot reach.
-    #[test]
-    fn restoring_content_restores_the_trashed_parents_above_it() {
-        let trash = relations(&[
-            ("dir", Some("live")),
-            ("sub", Some("dir")),
-            ("file", Some("sub")),
-            ("other", Some("dir")),
-        ]);
-        // `other` is a sibling of `sub`, not an ancestor of `file`: it stays put.
-        assert_eq!(
-            expand_restore(&uids(&["file"]), &trash),
-            vec![
-                vec!["dir".to_string()],
-                vec!["sub".to_string()],
-                vec!["file".to_string()],
-            ]
-        );
-    }
-
-    /// A node whose parent is not in the trash is already at the top: one wave,
-    /// no ancestors invented.
-    #[test]
-    fn a_node_under_a_live_parent_restores_on_its_own() {
-        let trash = relations(&[("file", Some("live")), ("elsewhere", None)]);
-        assert_eq!(
-            expand_restore(&uids(&["file"]), &trash),
-            vec![vec!["file".to_string()]]
-        );
-    }
-
-    /// The listing is materialised in chunks and can be stale, so a uid it does
-    /// not know about must still be restored rather than dropped.
-    #[test]
-    fn an_unlisted_uid_is_still_restored() {
-        let trash = relations(&[("dir", None)]);
-        assert_eq!(
-            expand_restore(&uids(&["missing"]), &trash),
-            vec![vec!["missing".to_string()]]
-        );
-    }
-
-    /// Asking for both a folder and something inside it restores each node once.
-    #[test]
-    fn overlapping_requests_do_not_duplicate_nodes() {
-        let trash = relations(&[("dir", None), ("file", Some("dir"))]);
-        assert_eq!(
-            expand_restore(&uids(&["dir", "file"]), &trash),
-            vec![vec!["dir".to_string()], vec!["file".to_string()]]
-        );
-    }
-
-    /// A node keeps the time it was first seen in the trash; a new one is dated
-    /// now only when the previous refresh saw the whole trash.
-    #[test]
-    fn trash_dates_are_kept_and_only_guessed_after_a_complete_refresh() {
-        let seen = HashMap::from([("old".to_string(), Some(5)), ("unknown".to_string(), None)]);
-        assert_eq!(first_seen_in_trash(&seen, "old", true, 9), Some(5));
-        assert_eq!(first_seen_in_trash(&seen, "old", false, 9), Some(5));
-        assert_eq!(first_seen_in_trash(&seen, "unknown", true, 9), None);
-        assert_eq!(first_seen_in_trash(&seen, "new", true, 9), Some(9));
-        assert_eq!(first_seen_in_trash(&seen, "new", false, 9), None);
-    }
-
-    /// A parent chain that loops back on itself must terminate.
-    #[test]
-    fn a_cyclic_listing_terminates() {
-        let trash = relations(&[("a", Some("b")), ("b", Some("a"))]);
-        let waves = expand_restore(&uids(&["a"]), &trash);
-        let total: usize = waves.iter().map(Vec::len).sum();
-        assert_eq!(total, 2);
     }
 
     /// The collapse [`Core::require_uid_writable`] performs, without a `Core`:
@@ -2502,7 +2197,7 @@ mod tests {
             node_helper_in_volume("device-volume", "fork", Some("device"), "fork", true);
         let fork_uid = fork_node.uid.clone();
         let fork_ino = state.intern(fork_root, fork_node);
-        state.children.insert(fork_root, vec![fork_ino]);
+        state.children.insert(fork_root, vec![fork_ino].into());
 
         let both = [super::ROOT_INO, fork_root];
         assert!(state.owns_visible_uid(&primary_uid, &both));
@@ -2537,7 +2232,9 @@ mod tests {
             node_helper_in_volume("device-volume", "child", Some("device"), "child.txt", false);
         let child_uid = child_node.uid.clone();
         let child_ino = state.intern(super::ROOT_INO, child_node);
-        state.children.insert(super::ROOT_INO, vec![child_ino]);
+        state
+            .children
+            .insert(super::ROOT_INO, vec![child_ino].into());
 
         assert!(visible(&state, &child_uid));
 
@@ -2547,7 +2244,7 @@ mod tests {
             "an invalidated listing is unknown and must not hide a valid resident child"
         );
 
-        state.children.insert(super::ROOT_INO, Vec::new());
+        state.children.insert(super::ROOT_INO, Vec::new().into());
         assert!(
             !visible(&state, &child_uid),
             "a present listing that omits the child proves it is no longer visible"
@@ -2562,7 +2259,9 @@ mod tests {
             node_helper_in_volume("primary-volume", "child", Some("root"), "child.txt", false);
         let child_uid = child_node.uid.clone();
         let child_ino = state.intern(super::ROOT_INO, child_node);
-        state.children.insert(super::ROOT_INO, vec![child_ino]);
+        state
+            .children
+            .insert(super::ROOT_INO, vec![child_ino].into());
 
         // Simulate ensure_children observing a complete primary-root listing.
         let snapshot = RootListingSnapshot::capture(&state, super::ROOT_INO).unwrap();
@@ -2606,7 +2305,9 @@ mod tests {
         let child =
             node_helper_in_volume("primary-volume", "child", Some("root"), "child.txt", false);
         let child_ino = state.intern(super::ROOT_INO, child);
-        state.children.insert(super::ROOT_INO, vec![child_ino]);
+        state
+            .children
+            .insert(super::ROOT_INO, vec![child_ino].into());
         let stale_snapshot = RootListingSnapshot::capture(&state, super::ROOT_INO).unwrap();
 
         let mut persisted_virtual = virtual_node(root_uid.clone(), "Shared with me".into(), 0);
@@ -2635,7 +2336,9 @@ mod tests {
 
         state.invalidate_listing(super::ROOT_INO);
         state.entries.get_mut(&child_ino).unwrap().node.name = "Shared with me".into();
-        state.children.insert(super::ROOT_INO, vec![child_ino]);
+        state
+            .children
+            .insert(super::ROOT_INO, vec![child_ino].into());
         let replacement_snapshot = RootListingSnapshot::capture(&state, super::ROOT_INO).unwrap();
         assert_ne!(stale_snapshot, replacement_snapshot);
         assert_eq!(
@@ -2714,7 +2417,9 @@ mod tests {
         let child =
             node_helper_in_volume("primary-volume", "child", Some("root"), "child.txt", false);
         let child_ino = state.intern(super::ROOT_INO, child);
-        state.children.insert(super::ROOT_INO, vec![child_ino]);
+        state
+            .children
+            .insert(super::ROOT_INO, vec![child_ino].into());
         let snapshot = RootListingSnapshot::capture(&state, super::ROOT_INO).unwrap();
 
         let mut descendant = node_helper_in_volume(
@@ -2830,7 +2535,9 @@ mod tests {
             node_helper_in_volume("device-volume", "open", Some("device"), "open.txt", false);
         let open_uid = open_node.uid.clone();
         let open_ino = state.intern(super::ROOT_INO, open_node);
-        state.children.insert(super::ROOT_INO, vec![open_ino]);
+        state
+            .children
+            .insert(super::ROOT_INO, vec![open_ino].into());
         state.entries.get_mut(&open_ino).unwrap().open_count = 1;
 
         let revoked_node =
@@ -2851,7 +2558,7 @@ mod tests {
             .get_mut(&super::ROOT_INO)
             .unwrap()
             .push(revoked_ino);
-        state.children.insert(revoked_ino, vec![child_ino]);
+        state.children.insert(revoked_ino, vec![child_ino].into());
 
         assert!(visible(&state, &open_uid));
         assert!(visible(&state, &child_uid));
@@ -2895,9 +2602,11 @@ mod tests {
         cycle_a_entry.parent = cycle_b;
         cycle_a_entry.node.parent_uid = Some(cycle_b_uid);
 
-        state.children.insert(super::ROOT_INO, vec![foreign_ino]);
-        state.children.insert(cycle_a, vec![cycle_b]);
-        state.children.insert(cycle_b, vec![cycle_a]);
+        state
+            .children
+            .insert(super::ROOT_INO, vec![foreign_ino].into());
+        state.children.insert(cycle_a, vec![cycle_b].into());
+        state.children.insert(cycle_b, vec![cycle_a].into());
 
         assert!(
             !visible(&state, &foreign_uid),
@@ -3462,18 +3171,9 @@ mod tests {
             let function = function_source(namespace, signature);
             assert_before(function, "require_writable", "lookup_child");
         }
-        for (signature, gate, remote_call) in [
-            ("fn make(", "require_uid_writable", ".mint("),
-            ("fn trash_child(", "require_uid_writable", ".trash_remote("),
-        ] {
-            let function = function_source(namespace, signature);
-            assert_before(function, gate, remote_call);
-        }
-
         let rename = function_source(namespace, "pub fn rename(");
         assert_before(rename, "self.authorize_replace(", "remove_replaced");
-        assert_before(rename, "remove_replaced", "self.host.queue_rename(");
-        assert_before(rename, "self.require_rename_access(", ".rename_remote(");
+        assert_before(rename, "remove_replaced", ".queue_rename(");
         let authorize = function_source(namespace, "fn authorize_replace(");
         assert_before(authorize, "check_replaceable", "require_rename_access");
         assert_before(authorize, "require_rename_access", "ReplaceJournal::begin");
@@ -3483,33 +3183,20 @@ mod tests {
             "require_uid_writable",
             ".create_folder(&parent_uid",
         );
-        for (signature, gate, remote_call, settle) in [
-            (
-                "fn rename(&self, rel: &Path",
-                "require_rename_access",
-                ".rename_remote",
-                "self.relocate_everywhere(&uid",
-            ),
-            (
-                "fn move_to(&self, rel: &Path",
-                "require_rename_access",
-                ".move_remote",
-                "self.relocate_everywhere(&uid",
-            ),
-            (
-                "fn delete(&self, rel: &Path",
-                "require_node_parent_access",
-                ".trash_nodes",
-                "self.forget_everywhere(&uid)",
-            ),
+        for signature in [
+            "fn rename(&self, rel: &Path",
+            "fn move_to(&self, rel: &Path",
         ] {
             let function = function_source(source, signature);
-            assert_before(function, "source_parent_uid", gate);
-            assert_before(function, gate, remote_call);
-            // The kernel did not see this change, so it has to be told the
-            // old name is gone (`docs/BUGS.md` B114).
-            assert_before(function, remote_call, settle);
+            assert_before(function, "source_parent_uid", "require_rename_access");
+            assert_before(function, "require_rename_access", "self.queue_relocation(");
         }
+        let delete = function_source(source, "fn delete(&self, rel: &Path");
+        assert_before(delete, "source_parent_uid", "require_node_parent_access");
+        assert_before(delete, "require_node_parent_access", ".trash_nodes");
+        // The kernel did not see this change, so it has to be told the old
+        // name is gone (`docs/BUGS.md` B114).
+        assert_before(delete, ".trash_nodes", "self.forget_everywhere(&uid)");
 
         let upload = include_str!("upload.rs");
         let run_uploads = function_source(upload, "async fn run_uploads(");
@@ -3530,6 +3217,7 @@ mod tests {
             "self.ensure_children(ino)",
             "self.settle_listing_sizes(ino)",
         );
+        assert_before(list, "self.settle_listing_sizes(ino)", "self.listed(ino");
         assert_before(list, "self.settle_listing_sizes(ino)", "node_size(&e.node)");
     }
 
@@ -3546,10 +3234,15 @@ mod tests {
             "let open = self.is_open_anywhere(uid)",
             "self.discard_queued_ops(uid)",
         );
-        assert_before(replaced, "if open_now", "self.cache.evict(uid)");
+        assert!(replaced.contains("self.queue_trash(uid, name, open)"));
+        let queued = function_source(VFS_ENQUEUE_SOURCE, "pub fn queue_trash_authorized(");
+        assert_before(queued, "if !open_now", "self.cache.evict(uid)");
         // ...but its queued ops go at once, open or not: a revision drained
         // after the trash landed on the trashed node and kept its name taken.
-        assert_eq!(replaced.matches("self.withdraw_queued_ops(uid)").count(), 2);
+        // A queued create is withdrawn here, anything else as its trash is
+        // queued.
+        assert_eq!(replaced.matches("self.withdraw_queued_ops(uid)").count(), 1);
+        assert_before(queued, "replace_ops_with_trash", "if open_now");
     }
 
     #[test]
@@ -3706,7 +3399,7 @@ mod tests {
             "for _ in 1..LISTING_ATTEMPTS",
             "Errno::EAGAIN.code()",
         );
-        assert_eq!(ensure.matches("self.list_children(ino)").count(), 2);
+        assert_eq!(ensure.matches("self.list_children(ino, ").count(), 2);
         assert!(
             !ensure.contains("?"),
             "an attempt's error must not skip the retry"
@@ -3866,12 +3559,13 @@ mod tests {
 
         let namespace = include_str!("../../pdfs-vfs/src/namespace.rs");
         let trash = function_source(namespace, "fn trash_child(");
-        assert_eq!(
-            trash
-                .matches("self.host.drop_queued(&uid, open_now)")
-                .count(),
-            2
+        assert_before(
+            trash,
+            "self.host.drop_queued(&uid, open_now)",
+            "self.host.queue_trash(&uid, name, open_now)",
         );
+        let queued = function_source(VFS_ENQUEUE_SOURCE, "pub fn queue_trash_authorized(");
+        assert_before(queued, "self.pending_blob(uid)", "release_dropped_below");
         let drop_queued = function_source(CORE_SOURCE, "fn drop_queued(");
         assert_before(
             drop_queued,
@@ -3891,21 +3585,6 @@ mod tests {
         let drain = function_source(VFS_REVISION_SOURCE, "pub fn drain_revision(");
         let upload = &drain[drain.find("begin_cancellable_upload").unwrap()..];
         assert_before(upload, "self.db.op_exists(op.id)", "File::open(&blob)");
-    }
-
-    #[test]
-    fn an_online_rename_writes_the_move_through_before_it_answers() {
-        // Through the raw lock, the move stayed in the state's outbox, and the
-        // next lookup rebuilt the destination from a database without it
-        // (B135).
-        let rename: String = function_source(
-            include_str!("../../pdfs-vfs/src/namespace.rs"),
-            "pub fn rename(",
-        )
-        .split_whitespace()
-        .collect();
-        assert!(rename.contains("self.state().relocate("));
-        assert!(!rename.contains(".lock().relocate("));
     }
 
     #[test]
@@ -4024,7 +3703,8 @@ mod tests {
             parent,
             node_helper("file_child", "parent_uid", "file.txt", false),
         );
-        st.children.insert(parent, vec![folder_child, file_child]);
+        st.children
+            .insert(parent, vec![folder_child, file_child].into());
 
         // unlink on folder -> EISDIR check
         let folder_entry = st.entries.get(&folder_child).unwrap();
@@ -4108,8 +3788,8 @@ mod tests {
         let moved = node_helper("moved", "src", "a.txt", false);
         let uid = moved.uid.clone();
         let ino = state.intern(src, moved);
-        state.children.insert(src, vec![ino]);
-        state.children.insert(dst, vec![]);
+        state.children.insert(src, vec![ino].into());
+        state.children.insert(dst, vec![].into());
         let dst_uid = state.entries[&dst].uid.clone();
 
         let mut notify = NotifyBatch::default();
@@ -4161,15 +3841,15 @@ mod tests {
         let moved = node_helper("moved", "src", "a.txt", false);
         let uid = moved.uid.clone();
         let ino = state.intern(src, moved);
-        state.children.insert(src, vec![ino]);
-        state.children.insert(dst, vec![]);
+        state.children.insert(src, vec![ino].into());
+        state.children.insert(dst, vec![].into());
         let dst_uid = state.entries[&dst].uid.clone();
 
         let mut notify = NotifyBatch::default();
         let outcome = relocate_in_mount(&mut state, &mut notify, &uid, &dst_uid, "b.txt", true);
         assert_eq!(outcome, Some(("a.txt".to_string(), true)));
-        assert_eq!(state.children.get(&src), Some(&vec![]));
-        assert_eq!(state.children.get(&dst), Some(&vec![ino]));
+        assert!(state.children[&src].is_empty());
+        assert_eq!(state.children[&dst], vec![ino]);
         assert_eq!(state.entries[&ino].node.name, "b.txt");
         for folder in [src, dst] {
             assert!(
@@ -4191,7 +3871,7 @@ mod tests {
         let file_node = node_helper("open-trash", "parent", "dirty.txt", false);
         let uid = file_node.uid.clone();
         let ino = state.intern(parent, file_node);
-        state.children.insert(parent, vec![ino]);
+        state.children.insert(parent, vec![ino].into());
         state.entries.get_mut(&ino).unwrap().open_count = 1;
 
         // The typed DB operation atomically replaces the old revision with the
@@ -4309,8 +3989,15 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let mut listings = pdfs_vfs::tree::listed_children(&entries, vec![1, 2]);
-        listings.values_mut().for_each(|kids| kids.sort());
+        let listings: HashMap<u64, Vec<u64>> =
+            pdfs_vfs::tree::listed_children(&entries, vec![1, 2])
+                .into_iter()
+                .map(|(folder, kids)| {
+                    let mut kids = kids.to_vec();
+                    kids.sort();
+                    (folder, kids)
+                })
+                .collect();
         assert_eq!(listings, HashMap::from([(1, vec![2, 3]), (2, vec![4])]));
     }
 
@@ -4383,74 +4070,5 @@ mod thumbnail_miss_tests {
             misses.remember_local((uid, ThumbnailType::Thumbnail.as_i32()), 42);
         }
         assert_eq!(misses.local.len(), 1);
-    }
-}
-
-#[cfg(test)]
-mod search_root_tests {
-    use super::*;
-
-    fn roots(pairs: &[(&str, &str)]) -> SearchRoots {
-        SearchRoots {
-            roots: pairs
-                .iter()
-                .map(|(root, local)| ((*root).to_string(), PathBuf::from(local)))
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn a_hit_below_a_root_resolves_through_it() {
-        let roots = roots(&[("Videos/Anime", "/home/u/anime")]);
-        assert_eq!(
-            roots.resolve("Videos/Anime/s01/e01.mkv").as_deref(),
-            Some("/home/u/anime/s01/e01.mkv")
-        );
-    }
-
-    #[test]
-    fn a_hit_outside_every_root_resolves_nowhere() {
-        let roots = roots(&[("Videos/Anime", "/home/u/anime")]);
-        assert_eq!(roots.resolve("Documents/tax.pdf"), None);
-    }
-
-    #[test]
-    fn a_sibling_sharing_a_name_prefix_is_not_below_the_root() {
-        // `Videos/Anime2` starts with `Videos/Anime` as a string and is a
-        // different folder; only a `/` boundary makes it a descendant.
-        let roots = roots(&[("Videos/Anime", "/home/u/anime")]);
-        assert_eq!(roots.resolve("Videos/Anime2/e01.mkv"), None);
-    }
-
-    #[test]
-    fn the_most_specific_root_wins() {
-        let roots = roots(&[
-            ("Videos", "/home/u/videos"),
-            ("Videos/Anime", "/home/u/anime"),
-        ]);
-        assert_eq!(
-            roots.resolve("Videos/Anime/e01.mkv").as_deref(),
-            Some("/home/u/anime/e01.mkv"),
-            "the root leaving the shortest descendant path is the one the user \
-             configured for this content"
-        );
-    }
-
-    #[test]
-    fn a_root_covering_the_whole_drive_resolves_everything() {
-        let roots = roots(&[("", "/home/u/drive")]);
-        assert_eq!(
-            roots.resolve("Documents/tax.pdf").as_deref(),
-            Some("/home/u/drive/Documents/tax.pdf")
-        );
-    }
-
-    #[test]
-    fn the_root_folder_itself_resolves_to_its_local_directory() {
-        let roots = roots(&[("Videos/Anime", "/home/u/anime")]);
-        assert_eq!(
-            roots.resolve("Videos/Anime").as_deref(),
-            Some("/home/u/anime/")
-        );
     }
 }

@@ -10,12 +10,13 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use pdfs_core::control::RestorableFolder;
+use pdfs_core::control::{ProfileBackupState, Response, RestorableFolder};
 use pdfs_core::mounts::MountMode;
 use pdfs_core::profile::{
     PROFILE_DIR_NAME, PROFILE_FILE_NAME, PROFILE_VERSION, Profile, ProfileFolder, ProfilePin,
-    is_profile_file_name, profile_file_name, saved_folder,
+    is_profile_file_name, profile_file_name, saved_folder, saved_ignore_patterns,
 };
 use pdfs_core::{CoreError, CoreResult};
 use proton_drive_rs::proton_sdk::ids::NodeUid;
@@ -26,8 +27,26 @@ use super::drive::DriveApi;
 use super::sync;
 use super::{Core, now_secs, parse_uid, this_hostname};
 use pdfs_core::lifecycle::ServiceBoard;
+use pdfs_core::shutdown::Shutdown;
 use pdfs_store::db::Db;
 use std::sync::Arc;
+
+/// `sync_state` keys of the backup: since when a change waits to be saved, when
+/// the last save got through, and why the last one did not.
+const DUE_KEY: &str = "profile_due_since";
+const SAVED_KEY: &str = "profile_saved_at";
+const ERROR_KEY: &str = "profile_save_error";
+/// The settings from `config.json` in the last save that got through, as
+/// [`saved_settings`] writes them.
+const SETTINGS_KEY: &str = "profile_saved_settings";
+
+/// How long after each failure in a row a save is tried again. Past the last
+/// one it waits for the link, the next change or the next start.
+const RETRY_AFTER: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(300),
+];
 
 /// Coalescing flags for background profile saves.
 ///
@@ -58,6 +77,7 @@ pub(crate) struct ProfileBackup {
     rt: tokio::runtime::Handle,
     db: Arc<Db>,
     services: ServiceBoard,
+    shutdown: Arc<Shutdown>,
     devices: Devices,
 }
 
@@ -69,6 +89,7 @@ impl Core {
             rt: self.rt.clone(),
             db: self.db.clone(),
             services: self.services.clone(),
+            shutdown: self.shutdown.clone(),
             devices: self.devices(),
         }
     }
@@ -91,7 +112,11 @@ impl Core {
         if items.is_empty() {
             return Err(CoreError::invalid("nothing to restore"));
         }
-        let device = self.devices().restore_source(device)?;
+        let own_backup = device.is_none();
+        let device = self
+            .devices()
+            .restore_source(device)?
+            .ok_or_else(|| CoreError::not_found("this computer has no backup to restore from"))?;
         let existing = self
             .db
             .sync_folder_list()
@@ -102,6 +127,13 @@ impl Core {
         let device_root = super::parse_uid(&device.root_uid)
             .ok_or_else(|| CoreError::internal("invalid device root"))?;
         let children = self.devices().device_root_nodes(&device_root)?;
+        // Before a folder is attached, so its first pass goes by them. Not
+        // where folders are synced already: a pattern from elsewhere would
+        // change what those sync.
+        let patterns_problem = match own_backup && existing.is_empty() {
+            true => self.profile().restore_ignore_patterns(&device_root).err(),
+            false => None,
+        };
         let reserved = crate::devices::sync_root_reserved();
         let mut roots: Vec<PathBuf> = existing
             .iter()
@@ -180,8 +212,45 @@ impl Core {
             info!(reason, "restore skipped a folder");
         }
         info!(restored, skipped = skipped.len(), "restore complete");
-        Ok(RestoreOutcome { restored, skipped })
+        Ok(RestoreOutcome {
+            restored,
+            skipped,
+            patterns_problem: patterns_problem.map(|e| e.message),
+        })
     }
+}
+
+/// Note how a save went. `due` is when the change it took was made, and
+/// `changed` whether another came while it ran. That one is still to be saved.
+fn note_outcome(
+    db: &Db,
+    due: Option<i64>,
+    changed: bool,
+    outcome: &CoreResult<bool>,
+) -> pdfs_core::Result<()> {
+    match outcome {
+        Ok(saved) => {
+            match saved {
+                true => db.set_state_i64(SAVED_KEY, now_secs())?,
+                // No computer to save for: a time would claim a backup that
+                // is not there.
+                false => db.clear_state(SAVED_KEY)?,
+            }
+            db.clear_state(ERROR_KEY)?;
+            if !changed && db.state_i64(DUE_KEY)? == due {
+                db.clear_state(DUE_KEY)?;
+            }
+        }
+        Err(e) => {
+            db.set_state_str(ERROR_KEY, &e.message)?;
+            // A change made just as the save before this one ended lost its
+            // note to it. Without one, no later start makes this save.
+            if db.state_i64(DUE_KEY)?.is_none() {
+                db.set_state_i64(DUE_KEY, due.unwrap_or_else(now_secs))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ProfileBackup {
@@ -190,8 +259,94 @@ impl ProfileBackup {
     ///
     /// Fire-and-forget by design: callers are mutation paths (add/remove a sync
     /// folder, switch a mode, pin a node, save settings) whose success does not
-    /// depend on the backup succeeding.
+    /// depend on the backup succeeding. The change is noted in the database
+    /// until a save took it, so one that fails, offline say, is made when the
+    /// link is back or the daemon starts ([`Self::resume_save`]). It used to
+    /// wait for the next change (`docs/BUGS.md` B68).
     pub(crate) fn touch_profile(&self) {
+        if let Err(error) = self.db.set_state_i64(DUE_KEY, now_secs()) {
+            warn!(%error, "noting that the profile changed failed");
+        }
+        self.start_save();
+    }
+
+    /// Save the profile if an earlier save of it did not get through, or if a
+    /// setting in it has changed since. The app and `pdfs` write settings to
+    /// `config.json` themselves, also while no daemon runs, so nothing tells
+    /// of the change (`docs/BUGS.md` B382).
+    pub(crate) fn resume_save(&self) {
+        match self.db.state_i64(DUE_KEY) {
+            Ok(Some(_)) => self.start_save(),
+            Ok(None) if self.settings_changed() => self.touch_profile(),
+            Ok(None) => {}
+            Err(error) => warn!(%error, "reading whether the profile is saved failed"),
+        }
+    }
+
+    /// Whether the last save holds other settings than `config.json` now.
+    fn settings_changed(&self) -> bool {
+        if !matches!(self.db.device_get(), Ok(Some(_))) {
+            return false;
+        }
+        let Ok(dirs) = pdfs_core::config::AppDirs::new() else {
+            return false;
+        };
+        // The defaults that stand in for a damaged file are no change by the
+        // user, and must not replace what the backup holds.
+        let Ok(cfg) = dirs.readable_config() else {
+            return false;
+        };
+        let now = saved_settings(&cfg.ignore_patterns, cfg.cache_budget, &cfg.mountpoint);
+        match self.db.state_str(SETTINGS_KEY) {
+            Ok(saved) => saved.as_deref() != Some(now.as_str()),
+            Err(error) => {
+                warn!(%error, "reading which settings are saved failed");
+                false
+            }
+        }
+    }
+
+    /// Take over the ignore patterns of the computer this one continues, unless
+    /// it has patterns of its own. Without them the files left out there were
+    /// synced here (`docs/BUGS.md` B382).
+    ///
+    /// A failure does not stop the restore of the folders, but the user has to
+    /// hear of it: files the other computer left out are synced here then.
+    fn restore_ignore_patterns(&self, root_uid: &NodeUid) -> CoreResult<()> {
+        let settings = |e: pdfs_core::Error| CoreError::internal(e.to_string());
+        let dirs = pdfs_core::config::AppDirs::new().map_err(settings)?;
+        if dirs
+            .readable_config()
+            .map_err(settings)?
+            .ignore_patterns
+            .is_some()
+        {
+            return Ok(());
+        }
+        let (profiles, unread) = self.load_profiles(root_uid)?;
+        let machine_id = dirs.machine_id().ok();
+        let hostname = this_hostname();
+        if let Some(saved) = saved_ignore_patterns(&profiles, machine_id.as_deref(), &hostname) {
+            dirs.change_ignore_patterns(|list| *list = saved.to_vec())
+                .map_err(settings)?;
+            info!(patterns = saved.len(), "ignore patterns restored");
+        }
+        // The one that could not be read may be that of the computer this one
+        // continues.
+        unread.map_or(Ok(()), Err)
+    }
+
+    /// The state of the backup, for `pdfs diagnose`.
+    pub(crate) fn backup_state(&self) -> ProfileBackupState {
+        let read = |key| self.db.state_i64(key).ok().flatten();
+        ProfileBackupState {
+            saved_at: read(SAVED_KEY),
+            due_since: read(DUE_KEY),
+            error: self.db.state_str(ERROR_KEY).ok().flatten(),
+        }
+    }
+
+    fn start_save(&self) {
         let (saving, dirty) = save_state();
         dirty.store(true, Ordering::SeqCst);
         // Someone is already uploading; they will see DIRTY and take another lap.
@@ -201,16 +356,58 @@ impl ProfileBackup {
         let this = self.clone();
         if let Err(error) = self.services.spawn_job("pdfs-profile-backup", move || {
             let (saving, dirty) = save_state();
-            while dirty.swap(false, Ordering::SeqCst) {
-                if let Err(e) = this.save_profile() {
-                    warn!(error = %e.message, "profile backup failed");
-                    break;
+            loop {
+                let mut waits = RETRY_AFTER.iter();
+                while dirty.swap(false, Ordering::SeqCst) {
+                    if this.save_noted() {
+                        waits = RETRY_AFTER.iter();
+                        continue;
+                    }
+                    match waits.next() {
+                        Some(&wait) if this.wait_to_retry(wait) => {
+                            dirty.store(true, Ordering::SeqCst);
+                        }
+                        _ => break,
+                    }
+                }
+                saving.store(false, Ordering::SeqCst);
+                // A change between the last look at `dirty` and the line above
+                // saw a save under way and left it to this one.
+                if !dirty.load(Ordering::SeqCst) || saving.swap(true, Ordering::SeqCst) {
+                    return;
                 }
             }
-            saving.store(false, Ordering::SeqCst);
         }) {
             tracing::warn!(%error, "could not start pdfs-profile-backup");
+            saving.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// Wait out `wait` before a save that failed is tried again, or until the
+    /// profile changes or the link is back. Whether to go on: not at a stop.
+    fn wait_to_retry(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        while Instant::now() < until && !save_state().1.load(Ordering::SeqCst) {
+            if !self.shutdown.sleep(Duration::from_millis(500)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// One save, with its outcome noted in the database. Whether it worked.
+    fn save_noted(&self) -> bool {
+        let due = self.db.state_i64(DUE_KEY).ok().flatten();
+        let outcome = self.save_profile();
+        if let Err(e) = &outcome {
+            warn!(error = %e.message, "profile backup failed; it is tried again");
+        }
+        let changed = save_state().1.load(Ordering::SeqCst);
+        if let Err(error) = note_outcome(&self.db, due, changed, &outcome) {
+            warn!(%error, "noting the profile backup's outcome failed");
+            return false;
+        }
+        outcome.is_ok()
     }
 
     /// Serialize this machine's arrangement and upload it to its own
@@ -225,13 +422,14 @@ impl ProfileBackup {
     /// Does nothing when no device is registered: a machine that has never
     /// synced a folder has nothing to describe, and registering a device just to
     /// hold an empty profile would put a stray computer in the user's Drive.
-    pub(crate) fn save_profile(&self) -> CoreResult<()> {
+    /// Returns whether there was one, and so whether anything was saved.
+    pub(crate) fn save_profile(&self) -> CoreResult<bool> {
         let Some(device) = self
             .db
             .device_get()
             .map_err(|e| CoreError::internal(format!("db: {e:?}")))?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let root_uid = parse_uid(&device.root_uid).ok_or_else(|| {
             CoreError::internal(format!("bad device root uid: {}", device.root_uid))
@@ -247,13 +445,19 @@ impl ProfileBackup {
 
         // The device root itself rejects file creation (B78), so the profile
         // lives one level down, in a folder created on first save.
-        let dir_uid = self.ensure_profile_dir(&root_uid)?;
+        let (dir_uid, created) = self.ensure_profile_dir(&root_uid)?;
 
         // Replace the existing document rather than adding a second file of the
         // same name: the profile is a single mutable record, and a folder with
         // `profile.json` and `profile (1).json` in it teaches the restore
         // nothing about which to trust.
-        let existing = self.find_device_child_file(&dir_uid, &file_name)?;
+        // A folder made just now is empty, and Drive may not list it yet: the
+        // first save of a new computer failed on that.
+        let existing = if created {
+            None
+        } else {
+            self.find_device_child_file(&dir_uid, &file_name)?
+        };
         match existing {
             Some(uid) => self
                 .rt
@@ -281,8 +485,16 @@ impl ProfileBackup {
                     .map_err(|e| CoreError::from_api(&e, "upload profile"))?;
             }
         }
+        let settings = saved_settings(
+            &profile.ignore_patterns,
+            profile.cache_budget,
+            &profile.mountpoint,
+        );
+        self.db
+            .set_state_str(SETTINGS_KEY, &settings)
+            .map_err(|e| CoreError::internal(format!("db: {e:?}")))?;
         info!(folders = profile.folders.len(), "profile backed up");
-        Ok(())
+        Ok(true)
     }
 
     /// Snapshot the local arrangement into a [`Profile`].
@@ -303,9 +515,11 @@ impl ProfileBackup {
                 recursive: row.recursive,
             })
             .collect();
+        // Not the defaults for a damaged file: they would replace the settings
+        // the backup holds.
         let cfg = pdfs_core::config::AppDirs::new()
-            .map(|d| d.load_config())
-            .unwrap_or_default();
+            .and_then(|dirs| dirs.readable_config())
+            .map_err(|e| CoreError::internal(e.to_string()))?;
         Ok(Profile {
             version: PROFILE_VERSION,
             device_uid: device_uid.to_string(),
@@ -372,17 +586,17 @@ impl ProfileBackup {
     }
 
     /// The device's `.proton-drive-linux` folder, creating it if this is the
-    /// first save on this device.
+    /// first save on this device. Also whether it was made now.
     ///
     /// Reused by stable identity rather than recreated: a second folder of the
     /// same name would split the profile across two documents, and the restore
     /// would have no way to tell which is current.
-    pub(crate) fn ensure_profile_dir(&self, root_uid: &NodeUid) -> CoreResult<NodeUid> {
+    pub(crate) fn ensure_profile_dir(&self, root_uid: &NodeUid) -> CoreResult<(NodeUid, bool)> {
         if let Some(uid) = self
             .devices
             .find_device_child_folder(root_uid, PROFILE_DIR_NAME)?
         {
-            return Ok(uid);
+            return Ok((uid, false));
         }
         let uid = self
             .rt
@@ -392,7 +606,7 @@ impl ProfileBackup {
             )
             .map_err(|e| CoreError::from_api(&e, "create profile folder"))?;
         info!(name = PROFILE_DIR_NAME, "created device profile folder");
-        Ok(uid)
+        Ok((uid, true))
     }
 
     /// Download and parse the profiles of every computer that syncs this
@@ -405,7 +619,10 @@ impl ProfileBackup {
     /// is left alone rather than trashed, so an older client on another
     /// machine keeps working. A profile that cannot be read is left out and
     /// logged; the others still count.
-    pub(crate) fn load_profiles(&self, root_uid: &NodeUid) -> CoreResult<Vec<Profile>> {
+    pub(crate) fn load_profiles(
+        &self,
+        root_uid: &NodeUid,
+    ) -> CoreResult<(Vec<Profile>, Option<CoreError>)> {
         let mut uids = match self
             .devices
             .find_device_child_folder(root_uid, PROFILE_DIR_NAME)?
@@ -420,6 +637,7 @@ impl ProfileBackup {
             }
         }
         let mut profiles = Vec::new();
+        let mut unread = None;
         for uid in uids {
             let mut buf: Vec<u8> = Vec::new();
             let parsed = self
@@ -430,11 +648,12 @@ impl ProfileBackup {
             match parsed {
                 Ok(profile) => profiles.push(profile),
                 Err(e) => {
-                    warn!(%uid, error = %e.message, "could not read a profile; leaving it out")
+                    warn!(%uid, error = %e.message, "could not read a profile; leaving it out");
+                    unread = Some(e);
                 }
             }
         }
-        Ok(profiles)
+        Ok((profiles, unread))
     }
 
     // ---- restore ----------------------------------------
@@ -451,13 +670,15 @@ impl ProfileBackup {
         &self,
         device: Option<&str>,
     ) -> CoreResult<Vec<RestorableFolder>> {
-        let device = self.devices.restore_source(device)?;
+        let Some(device) = self.devices.restore_source(device)? else {
+            return Ok(Vec::new());
+        };
         let root_uid = parse_uid(&device.root_uid).ok_or_else(|| {
             CoreError::internal(format!("bad device root uid: {}", device.root_uid))
         })?;
 
         let profiles = match self.load_profiles(&root_uid) {
-            Ok(p) => p,
+            Ok((profiles, _)) => profiles,
             // A missing or unreadable profile is not fatal: the remote tree
             // alone is enough to offer a restore, just with plainer defaults.
             Err(e) => {
@@ -525,6 +746,16 @@ impl ProfileBackup {
     }
 }
 
+/// The settings of `config.json` that a [`Profile`] holds, as one text to
+/// compare.
+fn saved_settings(
+    ignore_patterns: &Option<Vec<String>>,
+    cache_budget: Option<u64>,
+    mountpoint: &Option<String>,
+) -> String {
+    serde_json::json!([ignore_patterns, cache_budget, mountpoint]).to_string()
+}
+
 /// Only device backups belong in the device's cross-machine profile.
 fn profile_folders(folders: Vec<pdfs_store::db::StoredSyncFolder>) -> Vec<ProfileFolder> {
     folders
@@ -543,6 +774,8 @@ fn profile_folders(folders: Vec<pdfs_store::db::StoredSyncFolder>) -> Vec<Profil
 pub(crate) struct RestoreOutcome {
     pub(crate) restored: usize,
     pub(crate) skipped: Vec<String>,
+    /// Why the ignore patterns of the backup could not be taken over, if so.
+    pub(crate) patterns_problem: Option<String>,
 }
 
 impl RestoreOutcome {
@@ -556,12 +789,35 @@ impl RestoreOutcome {
     }
 
     /// Whether the restore did all it was asked. A skipped folder is a
-    /// failure the user has to see: the reply went out as "restoring folders"
-    /// before any work, and a restore that skipped every folder used to be
-    /// logged as a success, so nothing anywhere said that nothing would
+    /// failure the user has to see: a restore that skipped every folder used
+    /// to be logged as a success, so nothing anywhere said that nothing would
     /// download (`docs/BUGS.md` B269).
     pub(crate) fn complete(&self) -> bool {
-        self.skipped.is_empty()
+        self.skipped.is_empty() && self.patterns_problem.is_none()
+    }
+
+    /// What went wrong, in one line. Empty after a complete restore.
+    pub(crate) fn problems(&self) -> String {
+        let patterns = self.patterns_problem.iter().map(|why| {
+            format!("the ignore patterns could not be restored, check them in Preferences: {why}")
+        });
+        let all: Vec<String> = self.skipped.iter().cloned().chain(patterns).collect();
+        all.join("; ")
+    }
+
+    /// The answer to the request: an error that says which folders were left
+    /// out and why, if any were.
+    pub(crate) fn into_reply(self) -> Response {
+        if self.complete() {
+            return Response::Ok {
+                message: self.summary(),
+            };
+        }
+        Response::error(CoreError::invalid(format!(
+            "{}: {}",
+            self.summary(),
+            self.problems()
+        )))
     }
 }
 
@@ -600,6 +856,41 @@ fn default_local_path(name: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// What `pdfs diagnose` says of the backup, and whether the next start
+    /// makes it, both come from these notes (B68).
+    #[test]
+    fn the_outcome_of_a_save_is_noted() {
+        let dir = crate::sim::daemon::scratch("profile-save-outcome");
+        let db = Db::open(&dir.join("cache.db")).unwrap();
+        let at = |key| db.state_i64(key).unwrap();
+        let failed: CoreResult<bool> = Err(CoreError::internal("no route to host"));
+
+        db.set_state_i64(DUE_KEY, 5).unwrap();
+        note_outcome(&db, Some(5), false, &Ok(true)).unwrap();
+        assert!(at(SAVED_KEY).is_some() && at(DUE_KEY).is_none());
+
+        // Another change came while the save ran.
+        db.set_state_i64(DUE_KEY, 5).unwrap();
+        note_outcome(&db, Some(5), true, &Ok(true)).unwrap();
+        assert_eq!(at(DUE_KEY), Some(5));
+        note_outcome(&db, Some(4), false, &Ok(true)).unwrap();
+        assert_eq!(at(DUE_KEY), Some(5));
+
+        // The save before took the note of the change this one failed to save.
+        db.clear_state(DUE_KEY).unwrap();
+        note_outcome(&db, None, false, &failed).unwrap();
+        assert!(at(DUE_KEY).is_some());
+        assert!(db.state_str(ERROR_KEY).unwrap().is_some());
+
+        // Without a computer on Drive there is no backup to give a time for.
+        let due = at(DUE_KEY);
+        note_outcome(&db, due, false, &Ok(false)).unwrap();
+        assert!(at(SAVED_KEY).is_none() && at(DUE_KEY).is_none());
+        assert!(db.state_str(ERROR_KEY).unwrap().is_none());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn attached_my_files_folders_are_not_in_the_device_profile() {
         let dir = crate::sim::daemon::scratch("profile-folder-kinds");
@@ -621,6 +912,25 @@ mod tests {
             "/home/definitely-not-a-user-here/Documents"
         )));
         assert!(!path_is_usable_here(Path::new("relative/path")));
+    }
+
+    /// The folders are back, but without the patterns they sync more than they
+    /// did on the old computer (B382).
+    #[test]
+    fn a_restore_without_the_ignore_patterns_says_so() {
+        let mut outcome = RestoreOutcome {
+            restored: 2,
+            skipped: Vec::new(),
+            patterns_problem: None,
+        };
+        assert!(outcome.complete() && outcome.problems().is_empty());
+        outcome.patterns_problem = Some("no route to host".into());
+        assert!(!outcome.complete());
+        let Response::Error { message, .. } = outcome.into_reply() else {
+            panic!("reported as complete");
+        };
+        assert!(message.starts_with("restored 2 folder(s): the ignore patterns"));
+        assert!(message.ends_with("no route to host"));
     }
 
     #[test]
@@ -697,7 +1007,7 @@ mod tests {
     #[test]
     fn restoring_from_another_device_keeps_this_machines_identity() {
         let source = function_source(include_str!("devices.rs"), "fn restore_source(");
-        assert!(source.contains("ensure_device()"), "None is this machine");
+        assert!(source.contains("identify()"), "None is this machine");
         assert!(
             !source.contains("device_set"),
             "the cached row is untouched"

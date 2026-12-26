@@ -91,6 +91,9 @@ pub struct RemoteItem {
     /// enumerated in full (no baseline, or a moved mtime). `None` is never
     /// proof of anything.
     pub sha1: Option<String>,
+    /// A Proton Docs document or sheet. Its content is not a file revision, so
+    /// a local edit of it is kept as a conflict copy, never uploaded over it.
+    pub document: bool,
 }
 
 /// What a pass saw of a remote file: the signature its baseline records once
@@ -151,6 +154,9 @@ pub struct Outcome {
     /// the summary, which counts them by kind; a pass that made any does not
     /// keep its walk for the next one (`local_dirty`).
     pub local_changes: usize,
+    /// Paths whose kind changed, taken apart by this pass for the next one to
+    /// finish ([`crate::kinds`]).
+    pub kinds_changed: usize,
     /// Which sides the pass walked in full, rather than bringing the last
     /// walk up to date from the dirty set: the disk, and Drive. The root
     /// state counts a side covered only after a walk in full (`root`).

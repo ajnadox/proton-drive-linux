@@ -5,14 +5,14 @@
 //! view; what is queued here has passed those checks. Every failure is logged
 //! here, so a view only maps it to its own error.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pdfs_store::db::{OP_CREATE, OP_MKDIR, OP_RENAME, PARK_UNTIL, PendingOp, RenameMeta};
 use proton_drive_rs::Node;
 use proton_drive_rs::proton_sdk::ids::NodeUid;
 use tracing::{debug, error};
 
-use super::{Drain, DrainHost, now_millis};
+use super::{CREATE_OPEN_GRACE, Drain, DrainHost, now_millis};
 use crate::ids::local_node_uid;
 use crate::nodes::local_node;
 
@@ -65,16 +65,21 @@ impl<H: DrainHost> Drain<'_, H> {
             created_at: now_millis(),
             attempts: 0,
             last_error: None,
-            next_attempt_at: if hold { PARK_UNTIL } else { 0 },
+            next_attempt_at: match (hold, is_dir) {
+                (true, _) => PARK_UNTIL,
+                (false, true) => 0,
+                (false, false) => now_millis() + CREATE_OPEN_GRACE.as_millis() as i64,
+            },
         };
-        self.db.enqueue_op(&op).map_err(|e| {
+        self.db.enqueue_new_node(&op, &node).map_err(|e| {
             error!(%parent_uid, name, error = %e, "queueing local node failed");
             e
         })?;
         debug!(%uid, %parent_uid, name, is_dir, "created node offline; queued");
         // A folder is due now; without this the workers slept through it to
         // the idle poll (B160). A file is not: its bytes ride on the create, and
-        // its release wakes the drain, with bytes or without (B192).
+        // its release makes the create due and wakes the drain, with bytes or
+        // without (B192).
         if is_dir {
             self.wake();
         }
@@ -95,16 +100,43 @@ impl<H: DrainHost> Drain<'_, H> {
         new_parent_uid: &NodeUid,
         new_name: &str,
     ) -> DrainResult<()> {
-        self.enqueue_rename(ino, uid, old_parent_uid, new_parent_uid, new_name)?;
         // Through the guard, so the node's row has moved before the rename
         // answers. Through the raw lock it stayed in its old folder until
         // another thread released a guard, and a listing of that folder put
         // the node back under its old name (`docs/BUGS.md` B329).
-        self.tree()
-            .rename_in_place(ino, new_parent_ino, new_parent_uid, new_name);
+        //
+        // The op is queued under the same guard. A landing that saw the op
+        // before the entry moved kept the old name as the user's, and wrote
+        // it to the node's row after the rename had written the new one. A
+        // listing then took the row's name over Drive's (`docs/BUGS.md` B337).
+        {
+            let mut st = self.tree();
+            let original_name = st.entries.get(&ino).map(|entry| entry.node.name.clone());
+            self.enqueue_rename_from(uid, old_parent_uid, new_parent_uid, new_name, original_name)?;
+            if self.take_back_deleted(uid)? {
+                return Err(format!("{uid} was deleted while it was being renamed").into());
+            }
+            st.rename_in_place(ino, new_parent_ino, new_parent_uid, new_name);
+        }
         self.wake();
         debug!(%uid, %new_parent_uid, new_name, "renamed offline; queued");
         Ok(())
+    }
+
+    /// Drop the change just queued for `uid` if the file was deleted here
+    /// meanwhile. Returns whether it was.
+    ///
+    /// A trash that lands drops such a change. It hides the file first, so a
+    /// change queued too late for that finds the file hidden here
+    /// (`docs/BUGS.md` B398).
+    pub fn take_back_deleted(&self, uid: &NodeUid) -> DrainResult<bool> {
+        if !self.writes.is_hidden(uid) {
+            return Ok(false);
+        }
+        for blob in self.db.drop_changes(&uid.to_string())? {
+            self.cache.discard_staged(Path::new(&blob));
+        }
+        Ok(true)
     }
 
     /// Record the queued rename op, and nothing else: the caller moves the node
@@ -123,6 +155,24 @@ impl<H: DrainHost> Drain<'_, H> {
         new_parent_uid: &NodeUid,
         new_name: &str,
     ) -> DrainResult<()> {
+        let original_name = self
+            .tree
+            .lock()
+            .entries
+            .get(&ino)
+            .map(|entry| entry.node.name.clone());
+        self.enqueue_rename_from(uid, old_parent_uid, new_parent_uid, new_name, original_name)
+    }
+
+    /// [`Self::enqueue_rename`] for a node the tree has under `original_name`.
+    pub fn enqueue_rename_from(
+        &self,
+        uid: &NodeUid,
+        old_parent_uid: &NodeUid,
+        new_parent_uid: &NodeUid,
+        new_name: &str,
+        original_name: Option<String>,
+    ) -> DrainResult<()> {
         // A rename that replaces a queued one keeps where the node started.
         let meta = match self.db.pending_op_meta(&uid.to_string(), OP_RENAME) {
             Ok(Some(json)) => serde_json::from_str::<RenameMeta>(&json).map_err(|error| {
@@ -131,12 +181,7 @@ impl<H: DrainHost> Drain<'_, H> {
             })?,
             Ok(None) => RenameMeta {
                 original_parent_uid: old_parent_uid.to_string(),
-                original_name: self
-                    .tree
-                    .lock()
-                    .entries
-                    .get(&ino)
-                    .map(|entry| entry.node.name.clone()),
+                original_name,
             },
             Err(error) => {
                 error!(%uid, %error, "reading queued rename authority failed");
@@ -260,10 +305,20 @@ impl<H: DrainHost> Drain<'_, H> {
             error!(%uid, error = %e, "marking a withdrawn node trashed failed");
             e
         })?;
-        let read_from = self.pending_blob(uid);
+        // A create that is landing has moved the entry to the uid Drive gave
+        // the file, while the tree and the caller still have the stand-in.
+        // Asked after the ops are gone: the landing retires its op and moves
+        // the entry under one lock, so a row that has the real uid has its
+        // entry there by the time this gets the lock (`docs/BUGS.md` B351).
+        let landed =
+            pdfs_store::db::local_lid(&uid.to_string()).and_then(|lid| self.landed_lid_uid(lid));
+        let read_from: Vec<PathBuf> = std::iter::once(uid)
+            .chain(landed.as_ref())
+            .filter_map(|uid| self.pending_blob(uid))
+            .collect();
         let blobs = blobs
             .into_iter()
-            .filter(|blob| read_from.as_deref() != Some(Path::new(blob)))
+            .filter(|blob| !read_from.iter().any(|kept| kept == Path::new(blob)))
             .collect();
         self.release_dropped_below(blobs);
         Ok(())

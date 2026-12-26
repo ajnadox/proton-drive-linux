@@ -148,7 +148,7 @@ commands are for scripts and for cases where the mount is not available.
 | `pdfs devices rename UID NAME` | Rename a computer. |
 | `pdfs devices rm UID` | Remove a computer and its backup from the account. |
 | `pdfs devices join UID [--yes]` | Sync the same folders as another computer. This machine syncs into that computer's backup alongside it, then offers its folders like `pdfs sync restore`. Both computers keep them in step. `--yes` skips the confirmation and accepts every proposed path. |
-| `pdfs devices adopt UID` | Make this machine continue another computer's backup, for example after a reinstall. `--clear` returns to matching by hostname. |
+| `pdfs devices adopt UID` | Make this machine continue another computer's backup, for example after a reinstall. `--clear` returns to matching by hostname. `--new` registers this machine as a new computer instead, also when another one has its name. |
 | `pdfs devices migrate UID [--yes]` | Move another computer's folders into this computer's backup, then restore them here like `pdfs sync restore`. The other computer stays registered, without those folders. `--yes` skips the confirmation and accepts every proposed path. See [Recovery](RECOVERY.md). |
 
 ## Trash
@@ -176,6 +176,7 @@ commands are for scripts and for cases where the mount is not available.
 | `pdfs share PATH EMAILS... [--role viewer\|editor\|admin] [--message TEXT]` | Invite people to a file or folder. |
 | `pdfs members PATH` | List members, pending invitations and the public link, with the link's id and expiry. |
 | `pdfs share-role PATH ID KIND ROLE` | Change a member's or invitation's role. |
+| `pdfs share-resend PATH ID KIND` | Send a pending invitation's email again. |
 | `pdfs unshare PATH [ID KIND]` | Stop sharing, or remove one member or invitation. |
 | `pdfs public-link create PATH [--role] [--password] [--expires EPOCH]` | Create a public link. `--expires` takes Unix seconds. |
 | `pdfs public-link update PATH ID [--role] [--password TEXT \| --no-password] [--expires EPOCH \| --no-expiry]` | Change a public link's role, password or expiry. The URL stays the same, and an option you leave out is kept. |
@@ -194,6 +195,8 @@ commands are for scripts and for cases where the mount is not available.
 | `pdfs photos [--limit N] [--offset N] [--favorites]` | List the timeline, newest first. |
 | `pdfs open-photo UID` | Download a photo and print its cached path. |
 | `pdfs favorite UID [--remove]` | Mark or unmark a favorite. |
+| `pdfs upload-photo FILE` | Upload a picture or a video to the timeline and print its uid. |
+| `pdfs trash-photos UID...` | Move photos to the trash. A RAW and JPEG pair goes together. |
 | `pdfs albums` | List albums, including those shared with you. |
 | `pdfs album UID` | List an album's photos. |
 | `pdfs new-album NAME` | Create an album and print its UID. |

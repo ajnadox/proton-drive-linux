@@ -11,7 +11,7 @@ use super::Db;
 use pdfs_core::Result;
 
 /// Current schema version. Bump on every forward migration added below.
-pub(super) const SCHEMA_VERSION: i64 = 52;
+pub(super) const SCHEMA_VERSION: i64 = 55;
 
 impl Db {
     pub(super) fn migrate(&self) -> Result<()> {
@@ -604,6 +604,22 @@ impl Db {
             if has_intents && !has_column {
                 tx.execute_batch(MIGRATION_V52)?;
             }
+        }
+        if current < 53 {
+            let has_column: bool = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('sync_walk_item') WHERE name = 'document'",
+                [],
+                |row| row.get::<_, i64>(0).map(|n| n > 0),
+            )?;
+            if !has_column {
+                tx.execute_batch(MIGRATION_V53)?;
+            }
+        }
+        if current < 54 {
+            tx.execute_batch(MIGRATION_V54)?;
+        }
+        if current < 55 {
+            tx.execute_batch(MIGRATION_V55)?;
         }
         tx.execute(
             "INSERT INTO sync_state (key, value) VALUES ('schema_version', ?1)
@@ -1676,6 +1692,26 @@ const MIGRATION_V52: &str = "
 ALTER TABLE sync_intent ADD COLUMN sent_sha1s TEXT;
 ";
 
+/// v53: whether a saved walk's item is a Proton Docs document or sheet, so a
+/// walk resumed from it still keeps a local edit of one as a conflict copy.
+const MIGRATION_V53: &str = "
+ALTER TABLE sync_walk_item ADD COLUMN document INTEGER NOT NULL DEFAULT 0;
+";
+
+/// v54: what reading photo files for their location came to (see
+/// `photo_locations`). A row with `attempts` 0 is settled, with or without a
+/// location; one above 0 failed that often and is read again at `retry_at`.
+const MIGRATION_V54: &str = "
+CREATE TABLE IF NOT EXISTS photo_file_locations (
+  uid          TEXT PRIMARY KEY,
+  content_hash TEXT,
+  latitude     REAL,
+  longitude    REAL,
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  retry_at     INTEGER NOT NULL DEFAULT 0
+);
+";
+
 /// See [`MIGRATION_V49_COLUMNS`].
 const MIGRATION_V49: &str = "
 CREATE TABLE IF NOT EXISTS sync_remote_dirty (
@@ -1862,4 +1898,15 @@ const MIGRATION_V47: &str = "
 CREATE INDEX IF NOT EXISTS trash_parent ON trash(parent_uid);
 DELETE FROM trash;
 DELETE FROM sync_state WHERE key IN ('trash_synced_ms', 'trash_complete_ms');
+";
+
+/// v55: the SHA-1s of the bytes uploaded to a file since a revision of it was
+/// last recorded in `own_sealed_rev`. Any of them may be the revision Drive has.
+const MIGRATION_V55: &str = "
+CREATE TABLE IF NOT EXISTS sent_upload (
+  uid     TEXT NOT NULL,
+  sha1    TEXT NOT NULL,
+  sent_at INTEGER NOT NULL,
+  PRIMARY KEY (uid, sha1)
+);
 ";

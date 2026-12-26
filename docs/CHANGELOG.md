@@ -19,18 +19,347 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Fixed
 
-- **A file refreshed right after it was saved keeps its new size.** A refresh of the folder less
-  than a second after a file's new version reached Drive could show the file at the old version's
-  size, empty for a new file, until the folder was listed again (B334).
+- **Making a file available offline while its upload finishes** no longer fails now and then, and cannot leave the
+  content of an older revision in the cache (B383).
+- **A new computer leaves out the same files as the old one.** Restoring a computer's folders now brings its
+  ignore patterns too, and a change of the patterns alone is backed up (B382).
+- **A crash no longer loses a save that was synced to disk.** Killed at the wrong moment, the daemon went
+  back to the save before (B384).
+- **A crash during an upload no longer makes a conflict copy** of your own next save (B385, B394).
+- **A crash while one file is renamed over another no longer loses a file.** Many programs save that way. The
+  rename is now finished at the next start (B386).
+- **An append after two crashes no longer writes zeros** over the start of a new file (B387).
+- **A lost answer from Drive leaves no second copy.** A new file that was renamed, or saved as another file
+  moved away, before its upload was confirmed is still known as your own (B388, B392). Deleting it no longer
+  takes an empty file of another device with it (B390).
+- **A synced folder keeps what another device just changed.** Deleting a file or folder here no longer takes a
+  newer version with it that this computer had not seen yet (B389).
+- **A synced folder follows a file that became a folder**, and a folder that became a file. The two sides used
+  to stay different without a word (B391), or to stop for two minutes with a sync error (B402).
+- **A program no longer hangs for good after the daemon was killed** while it deleted, renamed or made a file.
+  The next start ends what still waits on the old mount (B393).
+- **On-demand folders come back after the daemon was killed.** One could stay unreachable until the next
+  restart (B395).
+- **A crash as a file is made no longer leaves an empty conflict copy** beside it when it is made again (B399).
+- **A crash as an upload is confirmed no longer loses the next save** of the new file (B406), or its new name (B408).
+- **A crash as a file is deleted or renamed no longer undoes that here.** The deleted file came back empty (B407), and
+  the renamed one kept its old name in the mount (B411).
+- **Two files can swap names offline.** One ended up under a conflict name (B404). So did a new folder that the
+  old one of its name was moved into (B412), and new files that took each other's names before Drive had confirmed
+  them, after a crash too (B403, B410).
+- **A file moved out of a folder before the folder is deleted no longer gets stuck in the trash** when its upload was
+  not confirmed yet (B405), and a file moved during its upload no longer shows in both folders (B409).
+- **A change to a file that is being deleted no longer stays in the queue for good** (B398).
+
+### Changed
+
+- **The client is tested by killing it.** New simulation runs kill the daemon at random moments and check that
+  nothing is lost. The acceptance suite does the same against Drive. Others change a synced folder on both
+  sides at once and check that both end up the same.
+
+Schema: 55.
+
+## [4.5.0] — 2026-12-25
+
+A new Places map, one layout for all pages, and fixes for changes that meet an upload, another
+device's edit or a dropped connection at the wrong moment: files and folders could read as empty, a
+deleted file could stay on Drive or come back, and an edit from another device could be replaced. It
+moves to proton-sdk 0.19.
+
+Twenty-two of these fixes (B57, B68, B71, B259, B262, B269, B349, B350, B352 to B356, B360 to B364, B366,
+B367, B380 and B381) are by André J ([@ajnadox](https://github.com/ajnadox)). Thank you.
+
+Schema: 54.
+
+### Added
+
+- **The Places map finds many more of your photos.** Proton knows the location only of photos whose
+  uploader sent it along. The app can now also look in the photos themselves, when you ask it to on the
+  Places page, and it takes over what Proton Gallery has read on the same computer (B369).
+- **The map can be used with the keyboard:** arrow keys, `+`, `-` and `0`.
+- **The Sync page's Overview lists what happened last,** with a way to the whole History. It was nearly
+  empty while everything was up to date.
+- **People you invited before they had a Proton account get in on their own once they join.** Their
+  invitation used to stay at "no Proton account yet" until you invited them a second time (B377).
+- **Send an invitation email again.** In the Share dialog, or with `pdfs share-resend`.
+- **The role of someone without a Proton account can be changed** before they accept.
+- **Photos uploaded from here carry their size.** Other Proton apps can lay out the gallery before they
+  have loaded the pictures.
+
+### Changed
+
+- **Places is one page: a map with the list of towns in view beside it.** It replaces the choice between
+  a grid and a map. A town, or everything in view, opens as a grid of photos, and a single photo opens in
+  the viewer, which steps through the photos in view.
+- **The map moves and zooms smoothly,** and markers no longer regroup while you drag it. Photos taken far
+  from any town are on it too.
+- **Town names on the map stay readable.** They are drawn on top of the map instead of into it, so they are
+  sharp at every zoom, make room for the markers and the buttons, and name the town a marker stands on.
+- **The path of the open folder is in the header of My files,** in place of the title and the row below it.
+  In a narrow window it has a row of its own. Icons in the grid start out larger.
+- **Pages have the same margins, column width and headers.** The search of the Trash moved to its header.
+- **Narrow windows have room for what matters.** The tabs of Sync and Shared with me move to the bottom
+  instead of being cut short, lists leave out their less important columns, and the photo filters show
+  their whole names.
+- **Albums and Drive galleries have their buttons beside their headings.** Hidden albums is the lock there.
+- **Shared with me shows a path only inside a shared folder.**
+- **Shared with me follows Drive's own notice** when something is shared with you or taken back, instead
+  of asking for the whole list every minute.
+- **Many requests at once cope better with Drive's rate limits.** One "too many requests" answer now makes
+  all requests of that kind wait, not only the one that got it.
+
+### Fixed
+
+- **Folder sync starts again on its own after an internal error.** An error outside a single folder's sync
+  stopped it for all folders until the service was restarted (B259).
+- **You are told when a synced folder cannot be watched for changes.** Its changes are then found every two
+  minutes instead of at once. It shows under Activity and in `pdfs diagnose` (B262).
+- **Changes from other devices are no longer missed when the disk is full for a moment.** The folder could
+  show its old contents, also after a restart, until something in it changed again (B57).
+- **Restoring folders tells you at once when one was left out, and why.** It said "Restoring folders…" even
+  when none could be, and the reason was only under Activity (B269).
+- **The backup of your folders and settings is made later if it fails, offline for example.** It used to
+  wait until you changed something else. `pdfs diagnose` shows when it was last saved (B68).
+- **A new file renamed just as its upload finishes no longer stays under its old name as well.** The old
+  name could not be deleted, and a later file of that name could be mistaken for it (B380).
+- **A conflict copy is no longer called identical to a file you just edited.** An edit that kept the file's
+  size still counted as the old content until it was uploaded. With `conflict_sweep` set to `enforce`, the
+  only copy of the old content could be moved to the trash (B71).
+- **Saving a setting no longer fails when several are saved in a row** by the app and the service at the
+  same time on a busy disk (B381).
+- **Reading a large file in the mount from start to end now loads further ahead.** It was meant to load
+  up to 8 blocks ahead, and stayed at 2 for every program that reads less than 4 MiB at a time, which is
+  nearly all of them (B376).
+- **Reads from the mount cost less work.** The list of a file's blocks stays in memory. It was read from
+  disk again for every 128 KiB, and written again for every block downloaded. Files kept offline stay
+  open between reads, where each read used to look up, open and check the copy again.
+- **Two programs reading different parts of one large file both load ahead.** Each one's reads looked like
+  jumps to the other's, so neither did.
+- **Folders with thousands of files stay quick.** Every file name looked up compared the names of the whole
+  folder, so listing one with 20,000 files compared 200 million names (B379).
+- **Places no longer starts over all the time.** Every change in Photos showed the progress of the whole
+  library, photos Drive did not answer for were asked for every few seconds, and the page was built anew
+  each time. New photos now appear in place, and the map stays where you left it (B370).
+- **Photos on the map show their picture.** Markers of single photos often stayed empty (B371).
+- **Pictures in a folder get their thumbnails.** They kept a generic icon when the folder was read again
+  before the thumbnails had arrived (B372).
+- **A reinstalled computer asks which backup is its own instead of guessing.** Looking for folders to
+  restore registered a second, empty computer when the hostname had changed, and said there was nothing
+  to restore. With two computers of the same name it took the first. `pdfs devices adopt --new` sets the
+  machine up as a new computer (B67). Reported by André J.
+- **An album no longer shows a photo that was just taken out of it.** The daemon's own change, reported
+  back by the event feed, could stop the album from being read again. A new album could be missing from
+  the list the same way (B374).
+- **Reading files from the mount keeps to the download limit.** Only whole-file downloads did, so opening
+  or copying a file used the full speed of the connection (B375).
+- **The History starts at its first heading.** It opened with "Today" scrolled out of sight (B373).
+- **A new file no longer stays empty when the local database is busy for a moment.** What was written to
+  it was refused and kept only in the recovery folder (B368).
+- **A file made just before the connection dropped keeps its size and can still be written.** It
+  could show a size about 500 bytes too large, and opening it for writing offline failed with an
+  input/output error (B367).
+- **A file made on another device is no longer missed when its folder is read at the wrong moment.** It
+  stayed missing here until something else changed in the folder (B366).
+- **A change from another device is no longer missed when the service stops at the wrong moment.** Stopped
+  while it was taking in several changes, it could count one as done before the folder was read again,
+  and a new file there stayed out of sight until the folder changed again (B361).
+- **A change made from another device during the first start is no longer missed.** A folder opened before
+  the client had begun to follow changes kept showing what it held then (B362).
+- **A folder renamed over another while the folder they are in is being read keeps its new name.** The old
+  name came back, and the folder it replaced came back with it (B363).
+- **A new file renamed just as its upload finishes keeps its new name.** Its old name could come back in
+  the mount while Drive had the new one (B364).
+- **A file can be kept offline before its upload is done.** A new file failed with "file not found",
+  and for an edited one the version before the edit was downloaded, which also failed without a
+  connection (B360).
+- **A change made on another device while a folder is being read is no longer missed.** The file stayed
+  missing here until something else changed in the folder (B359).
+- **A file renamed onto another keeps its name when the other was just renamed itself.** It could end up
+  as a conflict copy (B358).
+- **A file just uploaded is no longer downloaded again to open it.** This happened when its folder was
+  read again while the upload finished, and without a connection the file did not open (B119).
+- **A new file that is written slowly is uploaded once.** It was sent empty first and again with its
+  contents, which took nearly twice the requests (B357).
+- **A new file can be kept offline, shared or moved as soon as it is uploaded.** For a moment after the
+  upload, such a request could fail with "file not found" (B356).
+- **A new file deleted at once stays deleted.** Deleted in the moment after its upload, it could come
+  back in the folder, and the next delete or rename of a new file with its name then took the old one
+  (B355).
+- **A mirror folder no longer takes its own upload for another computer's edit.** When Drive answered
+  the check after an upload with the version before, the next edit was kept as a conflict copy. New
+  files are also no longer read once more in full on the pass after their upload (B354).
+- **Files get the right type on Drive.** A renamed file kept the type of its old name, and only a few
+  extensions had one at all, so videos and office documents were uploaded as unknown data (B353). This
+  also holds for a file renamed just as its upload finishes (B365).
+- **An edit saved on another device just before an upload is no longer replaced by it.** The edit made
+  here is kept as a conflict copy instead (B352). This also holds when Drive does not take a small
+  file in one request and it is sent in blocks (proton-sdk 0.18.1).
+- **A file that is open keeps its contents when another file is renamed over it.** Right after the
+  file was made, a program that still had it open could read it as empty or get an error (B351).
+- **A folder no longer reads as empty for a moment when Drive reports a change in it.** A program
+  could be told that a file was missing and make a second one, and a folder renamed over another
+  could replace it together with the files in it (B350).
+- **A deleted file no longer stays on Drive when the link drops at the wrong moment.** When Drive
+  made a new file but its answer was lost, and the file was then deleted, one more lost request
+  left it on Drive for good (B349).
+- **The gallery says when your session ended.** Only the Photos sync did; albums, sharing and
+  folder albums asked you to check your connection (proton-gallery-app-rs 0.6).
+- **A connection dropped while several files wait for the same key is retried.** The error lost
+  its kind on the way and counted as a permanent one (proton-sdk 0.18).
+- **A volume Drive closed to the account is no longer asked about every 10 seconds** as if the request had
+  failed by chance (B378).
+
+### Removed
+
+- **The `local_first` setting.** It was there for one release after 3.0.0, to make a new folder, a new
+  file, a rename or a delete through the mount wait for Drive again. These changes are now always
+  recorded locally and sent from the queue, which has been the default since 3.0.0. A
+  `config.json` that still has the setting is read as before; the setting does nothing.
+
+## [4.4.3] — 2026-12-21
+
+Files open in about a third of the time, a large photos library no longer keeps the daemon at
+full CPU, and gnome-keyring no longer crashes and asks for the password again. proton-sdk 0.17
+moves to rPGP 0.23, which fixes three advisories in its post-quantum signature checks.
+
+The speed-up of file opens and the fixes for Proton Docs documents and slow renames are by André J
+([@ajnadox](https://github.com/ajnadox)). The full CPU with a large photos library was reported by
+[@cm-01](https://github.com/cm-01). Thank you.
+
+Schema: **53**. A saved walk of a mirror folder records which files are Proton Docs documents.
+
+### Changed
+
+- **Refreshing a folder album in the gallery waits less.** Its folders are listed as soon as
+  their parent folder's listing comes back, instead of a whole level at a time, so one slow
+  folder holds up only its own subfolders (proton-drive-tree-rs 0.3.1).
+- **Files open in about a third of the time.** proton-sdk 0.15.6 locks new node keys the way
+  Proton's own clients do, and unlocks a file's keys only when they are needed. Opening a file made
+  before took 255 ms instead of 710 ms in André J's ([@ajnadox](https://github.com/ajnadox))
+  measurements, and a file made after it 182 ms instead of 552 ms.
+- **One request fewer for each upload of a changed file.** proton-sdk 0.15.7 refuses a revision
+  over a Proton Docs document from the details the upload already reads, so the client no longer
+  looks the file up first ([#305](https://github.com/narrrl/proton-drive-linux/issues/305)).
+- **Thumbnails of many files come in two requests per 150.** proton-sdk 0.16 reads the details of
+  up to 150 files at once and asks for their thumbnails by revision, where it sent a request per
+  file before.
+- **A slow upload slows down instead of failing.** When Proton's storage cuts a block upload that
+  takes too long (408, 499 or 504), the upload goes on with one block at a time; a 499 used to end
+  it.
+- **rPGP 0.23.** proton-sdk 0.17 moves to rPGP 0.23. Its ML-DSA code fixes three advisories:
+  GHSA-hcp2-x6j4-29j7, GHSA-5x2r-hc65-25f9 and GHSA-h37v-hp6w-2pp8, all in the checks of
+  post-quantum (ML-DSA) signatures.
+
+### Added
+
+- **The acceptance suite times files that are not on this device.** A new perf case evicts a
+  64 KiB file and an 8 MiB file and reads them back, timing the first and the last byte. On the
+  test account the small file took 0.82 s, and the large one gave its first 4 KiB after 1.00 s
+  and the rest after 1.94 s.
+- **`pdfs upload-photo` and `pdfs trash-photos`.** The command line can add a picture or a video
+  to the photos timeline and move photos to the trash, as the app's Photos page does.
+- **The acceptance suite covers Photos and large uploads.** One case uploads a photo and takes it
+  through the timeline, its thumbnail, a favorite, an album and the trash. Another times a full
+  refresh of the timeline and checks that its pages agree. A third times a 24 MiB file from the
+  write until it is on Drive, and reads it back from Drive.
+
+### Fixed
+
+- **Hidden albums come back in the gallery.** An album that an earlier version recorded as
+  removed while it was hidden stayed out of the gallery for good, even with hidden albums
+  shown. The next sync brings it and its photos back (proton-gallery-app-rs 0.3.5).
+- **pdfs no longer makes gnome-keyring crash and ask for the password again.** Before each
+  keyring call, pdfs opened a Secret Service session it did not need, and gave up on it after
+  2 seconds. gnome-keyring aborts when a client leaves before that session is set up, and it comes
+  back with every keyring locked. With many pdfs commands at once, the unlock prompt then showed up
+  out of nowhere. proton-auth-rs 0.6.1 unlocks without a session (B348).
+- **A large photos library no longer keeps the daemon at full CPU.** Reading the metadata of 150
+  photos had 20 seconds. On a slow CPU it never finished in time, and the daemon started over every
+  few seconds without saving anything. It now has a minute, asks for fewer photos at once when that
+  is not enough, and waits longer after each failed attempt, up to half an hour (B347,
+  [#347](https://github.com/narrrl/proton-drive-linux/issues/347)).
+- **A new file no longer lands as a conflict copy while a rename is only slow.** A file made
+  where another was just renamed away waited four attempts for the rename to free the name. On a
+  slow link the rename can wait behind an upload that lost an answer, and the new file landed as
+  `name (sync-conflict …)` a moment before the name was free. It now waits up to about a minute
+  for a rename that is not itself waiting for a name; two files swapping names still end after four
+  attempts (B345, [#298](https://github.com/narrrl/proton-drive-linux/issues/298)).
+- **An edit of a Proton Docs document in a mirror folder is kept as a conflict copy.** Writing into
+  a document's `.protondoc` link file in a mirror folder was refused on every pass, and the folder
+  reported it as blocked. The edit is now kept as a conflict copy and the link is put back (B346,
+  [#305](https://github.com/narrrl/proton-drive-linux/issues/305)).
+
+## [4.4.2] — 2026-12-19
+
+Accounts with Proton's post-quantum encryption turned on sync again.
+
+Schema: **52**, unchanged.
+
+### Fixed
+
+- **Accounts with post-quantum encryption turned on open again.** Turning it on in Proton's
+  settings gives the account new address keys of a post-quantum kind. The client could not read
+  them, so it skipped them, and the sync stopped with "cryptography error: failed to decrypt:
+  missing key". proton-sdk 0.15.5 reads these keys
+  ([#330](https://github.com/narrrl/proton-drive-linux/issues/330)).
+
+## [4.4.1] — 2026-12-19
+
+Fewer conflict copies, lost renames and files that come back on a slow or dropping link. Proton
+Docs documents open, a locked keyring no longer hangs the daemon, and the sign-in says the client
+is not Proton's, as Proton's guidelines ask. Thumbnails go to Drive as WebP.
+
+Most of the fixes in this release are by André J ([@ajnadox](https://github.com/ajnadox)),
+found by running the sync simulations over and over. Thank you.
+
+Schema: **52**, unchanged.
 
 ### Changed
 
 - **Signing in says the client is not Proton's.** The sign-in page and `pdfs login` show "This is
   a third-party application not officially supported by Proton.", as Proton's usage guidelines for
   apps it did not make ask, where the account is asked for.
+- **Thumbnails go to Drive as WebP.** A photo, video or song uploaded with a thumbnail sends it as
+  WebP without EXIF data, the format Proton asks apps to use, instead of JPEG. libwebp is built
+  in, so no new package is needed.
 
 ### Fixed
 
+- **A keyring that restarts no longer hangs the daemon.** When gnome-keyring crashed and came
+  back locked just as the daemon read its session, the daemon could wait forever, without logging
+  anything. Every keyring call now gives up after the unlock prompt's 60 seconds and 15 more, and
+  the daemon waits for the keyring to be unlocked (B344).
+- **A file deleted as it finishes uploading stays deleted.** A folder listed just after such a
+  file reached Drive could show it again until the client removed it there, and removing the
+  folder then failed as not empty (B343).
+- **A new file renamed while it uploads keeps its new name.** A file renamed while its upload was
+  on the wire, and listed by Drive before the upload's answer came back, could show under its old
+  name again. A new file of the old name was then written into it (B342).
+- **A locked keyring no longer hangs the daemon.** With the login keyring locked, the unlock
+  prompt waited for an answer forever, and the daemon never started, or never exited. It now
+  gives up after 60 seconds and reports the keyring as locked (B341).
+- **A saved file keeps its new size when Drive is slow to show it.** Right after a file's new
+  version reached Drive, Drive could still answer with the version before, and the file could
+  show the old size until the folder was listed again. The client now knows which version it
+  saved and waits for Drive to show it (B340).
+- **A file moved out of a folder stays moved.** A move that reached Drive while the folder it
+  left was being listed could be undone by that listing: the file was back under its old name and
+  not found under the new one (B339).
+- **A rename is no longer undone by an older change.** A file renamed while its upload landed
+  or its folder's size was counted could get its old name back at the next listing of the folder
+  (issue #320, B338).
+- **A file renamed while it uploads keeps its new name.** A rename made just as the file's
+  upload reached Drive could be undone by the next listing of the folder. A write to the new
+  name then made a new file, kept as a conflict copy (B337).
+- **A restart during a sync no longer shows a sync error.** A synced folder whose pass the daemon
+  stopped in the middle, for a restart or a shutdown, showed "sync error" until its next pass
+  ended. It now shows "waiting to resume sync" (B336).
+- **Refresh shows changes at once.** Refreshing a folder, from `pdfs refresh` or the app, left
+  sizes and versions the system already knew for up to 30 seconds. A restored version showed the
+  same delay, and could show the version it replaced until then (B335).
+- **A file refreshed right after it was saved keeps its new size.** A refresh of the folder less
+  than a second after a file's new version reached Drive could show the file at the old version's
+  size, empty for a new file, until the folder was listed again (B334).
 - **A file whose upload lost its answer is no longer uploaded twice.** When the upload of a new
   file reached Drive but the answer was lost, a retry before Drive listed the file made a second
   copy, or uploaded the file as a conflict copy (B333).
@@ -831,8 +1160,6 @@ Existing folders stay device backups. Older builds cannot open the upgraded data
 - **`proton-sdk` and `proton-drive-rs` 0.12.0.** Timestamps are converted where they enter
   from the SDK, and a photo keeps its own modification time now that it no longer follows the
   capture time. 0.12.0 fixes the photo duplicate check and failed-upload drafts below.
-  [The 0.11.0 review](SDK-0.11.0.md) and [the 0.12.0 review](SDK-0.12.0.md) list the new
-  features and breaking changes.
 
 - **The Google Photos import brings more of the export along** (B289).
   - Places from Google Photos are kept, so imported photos show up under **Places**.
@@ -3026,6 +3353,8 @@ First stable release: FUSE files-on-demand mount, sync daemon under `proton-driv
 - The outstanding FUSE defects tracked in `docs/BUGS.md`, plus a truncate defect, validated
   by a new POSIX compliance suite for the filesystem.
 
+[4.4.1]: https://github.com/narrrl/proton-drive-linux/releases/tag/v4.4.1
+[4.4.0]: https://github.com/narrrl/proton-drive-linux/releases/tag/v4.4.0
 [4.3.1]: https://github.com/narrrl/proton-drive-linux/releases/tag/v4.3.1
 [4.3.0]: https://github.com/narrrl/proton-drive-linux/releases/tag/v4.3.0
 [4.2.0]: https://github.com/narrrl/proton-drive-linux/releases/tag/v4.2.0
