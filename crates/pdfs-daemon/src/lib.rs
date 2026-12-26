@@ -188,17 +188,28 @@ fn not_empty_cause(error: &anyhow::Error) -> Option<pdfs_core::mountpoint::NotEm
 }
 
 fn mount_retry_schedule(error: &anyhow::Error, attempts: u32) -> Option<std::time::Duration> {
-    let root = error.chain().find_map(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()?
-            .get_ref()?
-            .downcast_ref::<pdfs_core::mountfail::RootLookup>()
-    });
-    if root.is_some_and(|root| root.needs_account_keys()) {
-        None
-    } else {
-        Some(mount_retry_delay(attempts))
+    use pdfs_core::mountfail::{RootLookup, SessionRefused, is_lasting};
+
+    let wrapped = || {
+        error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>()?.get_ref())
+    };
+    let root = wrapped().find_map(|cause| cause.downcast_ref::<RootLookup>());
+    if root.is_some_and(RootLookup::needs_account_keys) {
+        return None;
     }
+    let lasting = root.is_some_and(|root| is_lasting(&root.0))
+        || wrapped().any(|cause| cause.is::<SessionRefused>())
+        || error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref())
+            .any(is_lasting);
+    Some(if lasting {
+        lasting_retry_delay(attempts)
+    } else {
+        mount_retry_delay(attempts)
+    })
 }
 
 /// How long to wait before mount attempt `attempts + 1`, after `attempts`
@@ -210,13 +221,26 @@ fn mount_retry_schedule(error: &anyhow::Error, attempts: u32) -> Option<std::tim
 /// ceiling stays at minutes because a cold start without a network fails the
 /// same way, and must mount soon after the network returns.
 fn mount_retry_delay(attempts: u32) -> std::time::Duration {
+    doubling_delay(attempts, 120)
+}
+
+/// [`mount_retry_delay`] after an error no retry fixes: Proton refused, or the
+/// answer cannot be decrypted. Every attempt sends the same requests and gets
+/// the same answer, and Proton may count them against the account. A login and
+/// the app's Retry start the daemon again at once, so only a cure on Proton's
+/// side waits for this, up to half an hour.
+fn lasting_retry_delay(attempts: u32) -> std::time::Duration {
+    doubling_delay(attempts, 30 * 60)
+}
+
+/// 5 s after the first failure, twice as long after each one, up to `max_secs`.
+fn doubling_delay(attempts: u32, max_secs: u64) -> std::time::Duration {
     const BASE_SECS: u64 = 5;
-    const MAX_SECS: u64 = 120;
 
     let factor = 1u64
         .checked_shl(attempts.saturating_sub(1))
         .unwrap_or(u64::MAX);
-    std::time::Duration::from_secs(BASE_SECS.saturating_mul(factor).min(MAX_SECS))
+    std::time::Duration::from_secs(BASE_SECS.saturating_mul(factor).min(max_secs))
 }
 
 /// One mount run: resume the session, mount, and block until the mount ends
@@ -406,6 +430,50 @@ mod tests {
             mount_retry_schedule(&io.into(), 1),
             Some(mount_retry_delay(1))
         );
+    }
+
+    /// An error the next attempt gets as well waits longer than a network that
+    /// is down (`docs/BUGS.md` B263).
+    #[test]
+    fn a_mount_proton_refuses_is_tried_less_and_less_often() {
+        use pdfs_core::mountfail::{RootLookup, SessionRefused};
+        use pdfs_core::proton_sdk::{
+            ProtonError, api::ResponseCode, crypto::CryptoError, error::ProtonApiError,
+        };
+        let api = |code, http_status| {
+            ProtonError::Api(ProtonApiError {
+                code,
+                http_status,
+                message: "no".into(),
+                details: None,
+            })
+        };
+        let root = |cause| anyhow::Error::new(std::io::Error::other(RootLookup(cause)));
+        let session = SessionRefused(api(ResponseCode::Unauthorized, 401));
+        let resume = pdfs_core::Error::Proton(api(ResponseCode::Forbidden, 403));
+        let garbled = CryptoError::Decrypt("malformed data".into());
+        for (name, error, secs) in [
+            ("refused", root(api(ResponseCode::Forbidden, 403)), 1800),
+            ("garbled", root(garbled.into()), 1800),
+            ("session", std::io::Error::other(session).into(), 1800),
+            ("resume", resume.into(), 1800),
+            // A proxy, or the sign-in page of a public network.
+            ("not proton", root(api(ResponseCode::Unknown, 403)), 120),
+            ("busy", root(api(ResponseCode::TooManyRequests, 429)), 120),
+            (
+                "down",
+                root(api(ResponseCode::ServiceUnavailable, 503)),
+                120,
+            ),
+        ] {
+            let error = error.context("mount failed");
+            let secs_after = |n| mount_retry_schedule(&error, n).map(|delay| delay.as_secs());
+            assert_eq!(
+                (secs_after(1), secs_after(50)),
+                (Some(5), Some(secs)),
+                "{name}"
+            );
+        }
     }
 
     /// A refusal over a folder with files in it reaches the failure record

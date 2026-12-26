@@ -7,7 +7,15 @@
 # build with `--features pdfs-cli/axion,pdfs-gui/axion`. Both install the
 # same files, so the Axion package conflicts with the Proton one. The Axion
 # package is released from narrrl/axion-drive-linux.
-# Writes <output dir>/<package>_<version>_amd64.deb and prints its path.
+# The architecture is the build host's (dpkg --print-architecture), as the
+# binaries are built on it.
+#
+# With APT_KEYRING set to a binary OpenPGP keyring (gpg --export), the package
+# also installs the project's apt source and that key: apt then brings every
+# release from the flat repository packaging/apt/build-repo.sh publishes with
+# the GitHub release, like any other package update, and the app's own update
+# check stays quiet. The source is a conffile, so removing it is kept.
+# Writes <output dir>/<package>_<version>_<arch>.deb and prints its path.
 set -euo pipefail
 
 if [ $# -lt 3 ] || [ $# -gt 4 ]; then
@@ -19,6 +27,7 @@ version="$2"
 out="$3"
 package="${4:-proton-drive-linux}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+arch="$(dpkg --print-architecture)"
 
 case "$package" in
   proton-drive-linux)
@@ -85,6 +94,25 @@ install -Dm644 "$repo/data/basemap-v1.pmtiles" "$deb/usr/share/proton-drive-linu
 # Stops the running daemon before removal, so the mount stops mirroring deletes
 install -m755 "$repo/packaging/deb/prerm" "$deb/DEBIAN/prerm"
 
+# The apt source and the key its releases are signed with (see above).
+if [ -n "${APT_KEYRING:-}" ]; then
+  [ "$package" = proton-drive-linux ] || {
+    echo "error: APT_KEYRING is only for the proton-drive-linux package" >&2
+    exit 2
+  }
+  install -Dm644 "$APT_KEYRING" "$deb/usr/share/keyrings/proton-drive-linux.gpg"
+  # The releases of the repository this runs in, so a fork's packages
+  # update from the fork, as its AppImages do.
+  gh_repo="${GITHUB_REPOSITORY:-narrrl/proton-drive-linux}"
+  install -d "$deb/etc/apt/sources.list.d"
+  sed "s|github.com/narrrl/proton-drive-linux/|github.com/$gh_repo/|" \
+    "$repo/packaging/apt/proton-drive-linux.sources" \
+    > "$deb/etc/apt/sources.list.d/proton-drive-linux.sources"
+  echo /etc/apt/sources.list.d/proton-drive-linux.sources > "$deb/DEBIAN/conffiles"
+  # apt brings new releases, so the app never checks for them itself.
+  install -Dm644 /dev/null "$deb/usr/share/proton-drive-linux/managed-updates"
+fi
+
 installed_size=$(du -sk "$deb" | cut -f1)
 
 cat <<EOF > "$deb/DEBIAN/control"
@@ -92,7 +120,7 @@ Package: $package
 Version: $version
 Section: utils
 Priority: optional
-Architecture: amd64
+Architecture: $arch
 Maintainer: Nils Pukropp <contact@narl.io>
 Depends: polkitd, fuse3, libgtk-4-1 (>= 4.12.0), libadwaita-1-0 (>= 1.5.0), libsecret-1-0, libwebkitgtk-6.0-4, libimage-exiftool-perl
 ${relations}Installed-Size: ${installed_size}
@@ -101,6 +129,6 @@ Description: $description
 EOF
 
 mkdir -p "$out"
-file="$(cd "$out" && pwd)/${package}_${version}_amd64.deb"
+file="$(cd "$out" && pwd)/${package}_${version}_${arch}.deb"
 dpkg-deb --build "$deb" "$file" >&2
 echo "$file"

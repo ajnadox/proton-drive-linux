@@ -20,7 +20,7 @@ use tracing::{debug, info, warn};
 use super::{
     Drain, DrainHost, EarlierTwin, LandingUpload, NAME_HOLD_ATTEMPTS, adoptable,
     held_by_queued_change, holds_bytes, holds_name, is_already_exists, is_gone, is_local_uid_str,
-    keeps_landed_upload, now_millis, placed_in, staged_sha1,
+    keeps_landed_upload, name_holder, now_millis, placed_in, staged_sha1,
 };
 use crate::open::PendingRevision;
 
@@ -210,9 +210,18 @@ impl<H: DrainHost> Drain<'_, H> {
             }
             None => self.create_drained_node(op, &parent, &name),
         };
-        if real.as_ref().is_err_and(|e| is_already_exists(e.as_ref()))
-            && let Some((twin, holds_blob)) = self.adoptable_twin(op, &parent, &wanted)?
-        {
+        let taken = real
+            .as_ref()
+            .err()
+            .filter(|e| is_already_exists(e.as_ref()));
+        // Drive says which node has the name. A listing can still show the one
+        // that had it before (docs/BUGS.md B423).
+        let ours = match taken.map(|e| name_holder(e.as_ref(), &parent)) {
+            Some(Some(holder)) => self.adoptable_holder(op, &parent, &wanted, &holder)?,
+            Some(None) => self.adoptable_twin(op, &parent, &wanted)?,
+            None => None,
+        };
+        if let Some((twin, holds_blob)) = ours {
             info!(%local, %twin, wanted, "the name is held by our own unanswered create; adopting it");
             real = Ok(CreatedNode::known_by_uid(twin));
             blob_landed = holds_blob;
@@ -465,6 +474,39 @@ impl<H: DrainHost> Drain<'_, H> {
                 None => return Ok(None),
             },
         };
+        self.adopt_if_ours(op, twin)
+    }
+
+    /// [`Drain::adoptable_twin`] for `holder`, the node Drive named as the one
+    /// that has `name` when it refused the create.
+    fn adoptable_holder(
+        &self,
+        op: &PendingOp,
+        parent: &NodeUid,
+        name: &str,
+        holder: &NodeUid,
+    ) -> DrainResult<Option<(NodeUid, bool)>> {
+        if self.another_create_sent_as(op, parent, name)
+            || self.writes.is_hidden(holder)
+            || self.tree().known_as_other(holder)
+        {
+            return Ok(None);
+        }
+        match self.fetch_node_remote(holder)? {
+            Some(node) if holds_name(&node, parent, name) => self.adopt_if_ours(op, node),
+            Some(_) => Ok(None),
+            // Made so lately that Drive cannot show it yet. The next attempt
+            // sees whose it is.
+            None if self.sent_lately(op) => {
+                Err(format!("{name:?} is taken on Drive by a node that cannot be read yet").into())
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Take `twin`, which has the name create `op` wants, if an earlier attempt
+    /// at `op` made it, and say whether it holds the op's blob already.
+    fn adopt_if_ours(&self, op: &PendingOp, twin: Node) -> DrainResult<Option<(NodeUid, bool)>> {
         // A create uploads its bytes in the same call, so the node a lost
         // answer leaves holds them (docs/BUGS.md B127): the ones the op holds
         // now, or ones a write has replaced since (B156), which still go up.

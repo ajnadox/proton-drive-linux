@@ -47,6 +47,27 @@ original wording.
    it in the index in the same change.
 
 ```markdown
+### B423 — A file deleted and made again around a restart gets a conflict copy
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, `a_killed_daemon_loses_nothing_on_a_slow_link` seed 1, once in several runs on a busy machine
+**Where:** `Drain::create_local_node` and `Drain::adoptable_twin` in `crates/pdfs-vfs/src/drain/create.rs`
+
+**Repro:** Delete a file and save a new one under its name. Lose the answer to the new one's upload, and start the daemon
+again within a moment. Drive ends with the new file and a conflict copy with the same content. Nothing is lost.
+
+**Cause.** The retry finds the name taken and looks in the folder's listing for the file its first attempt made. Drive's
+listing is a moment behind, and still shows the deleted file under the name. A daemon that runs on knows that it
+deleted that one, but one just started does not, and took it for another device's.
+
+**Fix.** Drive's refusal says which file has the name (`ConflictLinkID`), and the retry looks at that one. If Drive cannot
+show it yet, the retry waits, for a minute at most. The listing is used only when the refusal names nothing.
+
+**Test:** `sim::daemon::tests::a_create_retried_while_the_file_before_it_is_still_listed_is_not_a_conflict`. The fake Drive
+now names the file too, as Drive does.
+
+---
+
 ### B196 — What the user sees, in one line
 
 **Status:** Open
@@ -68,19 +89,15 @@ original wording.
 
 | Entry | Title | What is left |
 |---|---|---|
-| [B307](#b307--a-write-in-the-echoes-simulation-can-wait-20-s-for-a-drive-call-that-never-answers) | A write in the echoes simulation can wait 20 s for a Drive call that never answers | Cause not found; seen once in CI |
-| [B91](#b91--the-daemon-hung-overnight-and-nothing-could-say-what-it-was-waiting-on) | The daemon hung overnight, and nothing could say what it was waiting on | The cause is not diagnosed; the daemon now reports where it is stuck and is restarted |
+| [B307](#b307--a-write-in-the-echoes-simulation-can-wait-20-s-for-a-drive-call-that-never-answers) | A write in the echoes simulation can wait 20 s for a Drive call that never answers | Cause not found; seen once in CI. Needs the logs of a failing run |
+| [B91](#b91--the-daemon-hung-overnight-and-nothing-could-say-what-it-was-waiting-on) | The daemon hung overnight, and nothing could say what it was waiting on | The cause is not diagnosed; the daemon now reports where it is stuck and is restarted. Needs a new occurrence |
 
 ### Partly fixed
 
 | Entry | Title | What is left |
 |---|---|---|
-| [B270](#b270--one-file-left-in-a-mirror-folder-clears-the-wipe-guard-for-all-the-others) | One file left in a mirror folder clears the wipe guard for all the others | A loss under nine in ten still goes through; no choice offered in the app |
-| [B263](#b263--a-mount-that-can-never-succeed-retries-every-5-s-and-tells-only-the-journal) | A mount that can never succeed retries every 5 s and tells only the journal | Errors no retry fixes back off like network errors |
-| [B259](#b259--the-sync-engine-can-die-or-hang-and-nothing-shows-it-until-a-restart) | The sync engine can die or hang, and nothing shows it until a restart | No pass deadline; the trigger in #53 is not known |
-| [B64](#b64--stable-publishing-lacks-data-safety-and-recovery-gates-crit-12) | Stable publishing lacks data-safety and recovery gates (CRIT-12) | Recovery approval before a release |
-| [B56](#b56--database-schema-version-parsing-fails-open-high-13) | Database schema version parsing fails open (HIGH-13) | Checking the tables against the version |
-| [B8](#b8--no-way-to-complete-a-captcha-so-a-gated-sign-in-is-unrecoverable) | No way to complete a CAPTCHA, so a gated sign-in is unrecoverable | Not tested against a real verification request |
+| [B270](#b270--one-file-left-in-a-mirror-folder-clears-the-wipe-guard-for-all-the-others) | One file left in a mirror folder clears the wipe guard for all the others | A loss under nine in ten still goes through; no choice offered in the app. Needs a decision on #395 |
+| [B64](#b64--stable-publishing-lacks-data-safety-and-recovery-gates-crit-12) | Stable publishing lacks data-safety and recovery gates (CRIT-12) | Recovery approval before a release. Needs the maintainer's decision |
 
 ### Fixed, not verified live
 
@@ -89,6 +106,10 @@ a live account since.
 
 | Entry | Title |
 |---|---|
+| [B422](#b422--a-new-revision-whose-size-was-not-read-back-cannot-be-opened-for-writing-offline) | A new revision whose size was not read back cannot be opened for writing offline |
+| [B423](#b423--a-file-deleted-and-made-again-around-a-restart-gets-a-conflict-copy) | A file deleted and made again around a restart gets a conflict copy |
+| [B56](#b56--database-schema-version-parsing-fails-open-high-13) | Database schema version parsing fails open (HIGH-13) |
+| [B263](#b263--a-mount-that-can-never-succeed-retries-every-5-s-and-tells-only-the-journal) | A mount that can never succeed retries every 5 s and tells only the journal |
 | [B414](#b414--a-slow-start-of-ffmpeg-turns-video-thumbnails-off) | A slow start of ffmpeg turns video thumbnails off |
 | [B413](#b413--a-thumbnail-just-made-is-made-again) | A thumbnail just made is made again |
 | [B417](#b417--what-is-written-while-a-conflict-copy-is-made-is-lost) | What is written while a conflict copy is made is lost |
@@ -419,6 +440,8 @@ a live account since.
 
 | Entry | Title |
 |---|---|
+| [B8](#b8--no-way-to-complete-a-captcha-so-a-gated-sign-in-is-unrecoverable) | No way to complete a CAPTCHA, so a gated sign-in is unrecoverable |
+| [B259](#b259--the-sync-engine-can-die-or-hang-and-nothing-shows-it-until-a-restart) | The sync engine can die or hang, and nothing shows it until a restart |
 | [B395](#b395--an-on-demand-folder-stays-dead-after-the-daemon-was-killed) | An on-demand folder stays dead after the daemon was killed |
 | [B379](#b379--a-lookup-compares-the-name-with-every-file-of-the-folder) | A lookup compares the name with every file of the folder |
 | [B376](#b376--read-ahead-never-grows-past-two-blocks) | Read-ahead never grows past two blocks |
@@ -625,6 +648,29 @@ uploads it.
 **Test:** `sim::daemon::tests::a_file_saved_during_the_switch_to_on_demand_is_kept`,
 `mirror::tests::an_eviction_deletes_only_what_is_on_drive` and
 `an_eviction_empties_a_folder_that_is_all_on_drive`.
+
+---
+
+### B422 — A new revision whose size was not read back cannot be opened for writing offline
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, looping the simulation `one_client_on_a_slow_link` (seed 354): 1 failure
+that 24 replays did not repeat. Writing over a file uploaded moments earlier answered
+`Input/output error`, and the log said "could not settle the size of the base for a write open".
+**Where:** `Drain::refresh_after_upload` in `crates/pdfs-vfs/src/drain/revision.rs`
+
+**Repro:**
+`sim::daemon::tests::a_revision_listed_before_it_is_read_back_opens_for_writing_offline`.
+
+**Cause.** B367, for a new revision of a file in place of a new file. After an upload the file is
+read back. When the link went down before that, the tree kept the revision before. The next listing
+had the new one, without a size, and `State::keep_revision_mtime` keeps a known size only for the
+same revision. The size was dropped, and with the link down again an open for writing failed.
+
+**Fix.** The upload already answers with the revision it sealed. When it cannot be read back, the
+tree's node gets that revision with the size and digest sent (`Drain::stamp_as_sent`), and the
+revision is recorded as this mount's own. The node keeps its time, which the cached content is
+under. A node that a newer write or another device's revision has changed meanwhile is left alone.
 
 ---
 
@@ -3504,6 +3550,12 @@ of a failing run, which the simulation keeps.
 **Tried again (2026-12-25).** Seed 4 passed 364 of 364 times on `419f7f52` plus the B57 fix, eight runs at a
 time for eight minutes. Not reproduced, so the cause is still not known.
 
+**Tried again (2026-12-26).** Seed 4 passed more than 130 times on `fc0a6c28` plus the B422 fix, on a machine kept
+busy with other work. As many runs over a smaller number of new seeds passed too. Not reproduced.
+
+**What is needed.** The files of a run that fails this way: its steps, Drive's journal and `daemon.log`. CI
+uploads them as `simulation-diagnostics` when the job fails. Save them before they expire.
+
 ---
 
 ### B306 — A change made as its node's create lands is refused with "Permission denied"
@@ -4750,6 +4802,10 @@ of it.
 through. The app does not offer the choice yet: confirm the deletions on the other side, or sync
 from scratch.
 
+**What is needed (2026-12-26).** A decision, not more investigation. A lower limit without a way to confirm a
+deletion would stop a large cleanup that was meant. #395 proposes both, and asks whether the lower limit
+should be a change of its own.
+
 **Test:** `one_survivor_of_a_large_folder_does_not_clear_the_wipe_guards`,
 `a_small_folder_trips_the_wipe_guards_only_when_everything_is_gone` in
 `crates/pdfs-fuse/src/sync/planner.rs`.
@@ -4936,7 +4992,7 @@ and stop.
 
 ### B263 — A mount that can never succeed retries every 5 s and tells only the journal
 
-**Status:** Partly fixed. A cold root lookup that needs account keys waits for recovery. Other persistent startup errors still back off and retry.
+**Status:** Fixed (unverified)
 **Found:** 2026-10-31, issue #40: the app showed "Connecting… waiting for the Proton Drive
 service" for days, `pdfs diagnose` only reported the control socket missing, and the reporter
 uninstalled.
@@ -4964,9 +5020,16 @@ the error is written nowhere a front end can read it.
 - The app shows "Can't open your Drive" with the error and a Retry button instead of
   "Connecting…". The tray says "Signed in as … — can't open your Drive". `pdfs diagnose` reports
   `[FAIL] mount: failing for …`. `systemctl --user status` shows the error as the unit's status.
-- With no cached root, a locked keychain or a missing decryption key parks the daemon until Retry or a fresh login restarts the service (#40). Other crypto and HTTP errors still use the bounded retry schedule.
+- With no cached root, a locked keychain or a missing decryption key parks the daemon until Retry or a fresh login restarts the service (#40).
+- Any other error the next attempt gets as well doubles to half an hour instead of two minutes
+  (`lasting_retry_delay` in `crates/pdfs-daemon/src/lib.rs`): Proton refused with a code of its own
+  that is not worth a retry, refused the session, or sent something that cannot be decrypted
+  (`mountfail::is_lasting`). That is 48 attempts a day instead of 720. An answer without one of
+  Proton's codes keeps the two minutes, since a proxy or the sign-in page of a public network gives
+  those. A login or Retry starts the service again at once.
 
-**Test:** `a_failing_mount_backs_off_to_a_ceiling` in `pdfs-cli`;
+**Test:** `a_failing_mount_backs_off_to_a_ceiling` and
+`a_mount_proton_refuses_is_tried_less_and_less_often` in `pdfs-daemon`;
 `a_recorded_failure_reads_back_until_cleared` in `pdfs-core`. On 2026-10-31 a second
 `pdfs daemon` beside the running one failed on the database lock three times in 18 s (at 0, 5
 and 15 s) and recorded `attempts: 3` with the lock error.
@@ -5065,7 +5128,7 @@ before its pass. A pause that lands between passes now stops the rest of the bur
 
 ### B259 — The sync engine can die or hang, and nothing shows it until a restart
 
-**Status:** Partly fixed. A hung pass is reported but not ended.
+**Status:** Fixed. The reporter of #53 wrote on 2026-11-29 that syncing works with 4.0.0. A hung pass is reported, not ended, on purpose.
 **Found:** 2026-10-31, issue #53: a newly added folder did not sync until the reporter restarted
 the app. All FUSE workers were idle, nothing was queued, and the warning-level journal was
 empty (B258).
@@ -5103,7 +5166,10 @@ is why it helps.
 - A panic outside a pass starts the engine again on the same channel (`keep_running`), after 5 s
   and then twice as long each time, up to 10 minutes. Nothing sent to it meanwhile is lost, and the
   folders are watched and walked in full again.
-- Not done: a deadline for a pass. Each request in a pass is bounded, and a pass over a large folder
+- The trigger in #53 was most likely size. A pass over a very large mirror folder took so long that the others
+  waited behind it, and a restart threw its work away (B294). Since 4.0.0 the listing of
+  Drive picks up where it stopped, and most passes list only what changed.
+- Not done, on purpose: a deadline for a pass. Each request in a pass is bounded, and a pass over a large folder
   can rightly take hours.
 
 **Test:** `a_panicking_pass_is_contained_and_counted`, `the_running_pass_is_reported`,
@@ -9712,6 +9778,15 @@ have no op-level deadline of their own — each individual HTTP call is bounded 
 API / 300 s storage timeouts, but a sequence of them is not. The next occurrence should be a
 one-line answer from `pdfs diagnostics` or from the stall WARN.
 
+**What is needed (2026-12-26).** A new occurrence. No issue has reported one since, and there is no
+reproduction, so only new evidence helps. If the mount stops answering, before any restart:
+
+1. `timeout 10 pdfs diagnostics > hang.txt`. It shows which part is stuck.
+2. `journalctl --user -u proton-drive.service --since "1 hour ago" > journal.txt`
+3. Post both in an issue, with `pdfs --version`.
+
+systemd restarts a daemon that stops answering. The journal from before the restart is then what to post.
+
 ---
 
 ### B90 — The local-file indexer walks into foreign FUSE mounts, and a dead one makes the daemon unkillable
@@ -11306,6 +11381,13 @@ still marked unverified can ship as stable.
 checks, full managed mode matrix, migration/power-loss recovery, clean install/
 upgrade tests, and explicit sign-off for every critical/high integrity issue.
 
+**What is needed (2026-12-26).** A decision by the maintainer, not code that someone else can write first. The
+release workflow runs the checks, the offline acceptance suite and an upgrade through apt before it publishes,
+and `Before a release` in [TESTING.md](TESTING.md#before-a-release) lists the runs on test accounts. Nothing
+makes a tag wait for those. A GitHub environment with a required reviewer would, set in the repository's settings
+and named in the `publish` job. The one there is, `rpm signing`, has no reviewer. If a release should not wait,
+this can be closed as accepted.
+
 ---
 
 ### B63 — Release version identity is inconsistent and unenforced (HIGH-20)
@@ -11465,7 +11547,7 @@ fails in 3 of 3 runs without the fix and passes in 3 of 3 with it.
 
 ### B56 — Database schema version parsing fails open (HIGH-13)
 
-**Status:** Partly fixed — future, malformed and missing versions are refused; validating the schema itself remains open
+**Status:** Fixed (unverified)
 **Found:** 2026-07-22, 1.0 database audit
 **Where:** `crates/pdfs-core/src/db/migrations.rs`, `Db::migrate`
 
@@ -11488,8 +11570,17 @@ database holding only `schema_version = 'abc'` opened and was migrated from the 
 **Released schemas (2026-12-25).** No migration a release has shipped was changed later, compared over every
 release tag up to 4.4. So a database of any release has the tables that the migrations up to its version
 make. `a_released_migration_is_never_changed` keeps it that way. Upgrades are tested from a database 2.8.2
-wrote and from V16, V17, V35 and V40 fixtures, not from every version.
-Left: checking, as a database opens, that its tables match its version.
+wrote and from V16, V17, V35 and V40 fixtures.
+
+**The tables (2026-12-26).** A database that lacks a table or column its version has is refused as it opens,
+and the error names what is missing (`check_tables`). Before, it opened, and failed at the first query of what
+was missing, with the mount up. The check runs after the migrations and before they are committed, so a refused
+database is left as it was. More tables or columns than the version has are no reason to refuse. The tables are
+listed in `crates/pdfs-store/src/db/tables.txt`, which `the_listed_tables_are_what_the_migrations_make` holds to
+the migrations.
+
+Tests: `refuses_a_database_without_a_table_or_column_its_version_has`, which failed on `main`, and
+`a_database_of_every_version_upgrades_to_what_a_new_one_is`, which upgrades an empty database of each version.
 
 ---
 
@@ -13273,7 +13364,7 @@ the file, and `xdg_open` ran.
 
 ### B8 — No way to complete a CAPTCHA, so a gated sign-in is unrecoverable
 
-**Status:** Implemented, partially verified — the bridge is proven, a real gate is not
+**Status:** Fixed. A real CAPTCHA was solved through the browser on 2026-10-08 (#29)
 **Found:** 2026-07-19, user hit `proton api error Unknown (http 422): For
 security reasons, please complete CAPTCHA` and had no way to answer it.
 **Where:** SDK `api.rs`/`http.rs`/`session.rs`, `pdfs-core/src/auth.rs`,
@@ -13316,6 +13407,10 @@ the page solved, that is the first thing to check — `extract_token` in
 **Note:** the SDK half shipped as proton-sdk / proton-drive-rs **0.1.11**. The
 workspace requirement was widened to `"0.1"` at the same time, so later 0.1.x
 releases are picked up by `cargo update` without an edit here.
+
+**A real one (2026-10-08).** In #29 Proton asked for a CAPTCHA at sign-in. The page could not open in the app on
+that system, so it was solved in the browser (`auth::browser_verified`), and the sign-in went through. The page
+in the app's own window has not been confirmed the same way.
 
 ---
 

@@ -349,11 +349,8 @@ impl Server {
         if !self.is_folder(parent) {
             return Err(api(ResponseCode::DoesNotExist, "parent folder not found"));
         }
-        if self.live_child_named(parent, name).is_some() {
-            return Err(api(
-                ResponseCode::AlreadyExists,
-                "a file or folder with that name already exists",
-            ));
+        if let Some(holder) = self.live_child_named(parent, name) {
+            return Err(name_taken_by(&holder));
         }
         self.make_room(content.len())?;
         let uid = self.mint_uid();
@@ -487,6 +484,7 @@ impl FakeDrive {
             hold_event: Mutex::new(None),
             hold_landing: Mutex::new(None),
             drop_after_create: AtomicBool::new(false),
+            drop_after_revision: AtomicBool::new(false),
             drop_trash: AtomicBool::new(false),
             lose_create_reply: AtomicBool::new(false),
             hold_create_reply: Mutex::new(None),
@@ -819,6 +817,8 @@ struct ClientInner {
     hold_any_landing: AtomicBool,
     /// Set by [`FakeClient::drop_link_after_next_create`].
     drop_after_create: AtomicBool,
+    /// Set by [`FakeClient::drop_link_after_next_revision`].
+    drop_after_revision: AtomicBool,
     /// Set by [`FakeClient::drop_next_trash`].
     drop_trash: AtomicBool,
     /// Set by [`FakeClient::lose_reply_to_next_create`].
@@ -932,6 +932,13 @@ impl FakeClient {
     /// back on waits for [`is_online`](Self::is_online) to say it went down.
     pub fn drop_link_after_next_create(&self) {
         self.0.drop_after_create.store(true, Ordering::SeqCst);
+    }
+
+    /// Take the link down as soon as the next revision of a file has been
+    /// answered, as [`drop_link_after_next_create`](Self::drop_link_after_next_create)
+    /// does for a create.
+    pub fn drop_link_after_next_revision(&self) {
+        self.0.drop_after_revision.store(true, Ordering::SeqCst);
     }
 
     /// Make the next file create on Drive and lose its answer, as a link that
@@ -1483,6 +1490,9 @@ impl FakeClient {
         if self.0.lose_revision_reply.swap(false, Ordering::SeqCst) {
             return Err(no_answer());
         }
+        if self.0.drop_after_revision.swap(false, Ordering::SeqCst) {
+            self.set_online(false);
+        }
         if self.0.lose_revision_read_back.swap(false, Ordering::SeqCst) {
             *self.0.lose_read.lock() = Some(file_uid.clone());
         }
@@ -1730,11 +1740,8 @@ impl DriveApi for FakeClient {
             if !server.is_folder(parent_uid) {
                 return Err(api(ResponseCode::DoesNotExist, "parent folder not found"));
             }
-            if server.live_child_named(parent_uid, name).is_some() {
-                return Err(api(
-                    ResponseCode::AlreadyExists,
-                    "a file or folder with that name already exists",
-                ));
+            if let Some(holder) = server.live_child_named(parent_uid, name) {
+                return Err(name_taken_by(&holder));
             }
             let uid = server.mint_uid();
             let now = now_secs();
@@ -2362,6 +2369,19 @@ fn read_all(reader: &mut (dyn Read + Send)) -> Result<Vec<u8>> {
 
 fn io_error(error: std::io::Error) -> ProtonError {
     ProtonError::invalid_operation(format!("local i/o: {error}"))
+}
+
+/// The answer to a create under a name that is taken. Drive says which node
+/// has it.
+fn name_taken_by(holder: &NodeUid) -> ProtonError {
+    let mut error = api(
+        ResponseCode::AlreadyExists,
+        "a file or folder with that name already exists",
+    );
+    if let ProtonError::Api(error) = &mut error {
+        error.details = Some(serde_json::json!({ "ConflictLinkID": holder.link_id.to_string() }));
+    }
+    error
 }
 
 fn api(code: ResponseCode, message: &str) -> ProtonError {

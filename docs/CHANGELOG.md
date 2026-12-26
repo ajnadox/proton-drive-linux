@@ -13,14 +13,29 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Added
 
+- **Debian and Ubuntu get updates through apt.** The `.deb` from the release page now adds the
+  project's apt source and signing key. Install it once, and `apt upgrade` or the system's
+  updater brings each new release. `apt purge` removes the source with the package.
+- **ARM64 packages.** Every release also has `.deb`, `.rpm`, `.tar.gz` and AppImage builds for
+  aarch64, for ARM laptops, Raspberry Pi and Asahi Linux.
 - **openSUSE packages.** Tumbleweed and Leap 16 get the client from the COPR repository, and updates with
   `zypper update`. The RPM spec names its build dependencies by their pkg-config names, so it builds on
   openSUSE as on Fedora.
 - **A release can be checked.** It has `SHA256SUMS`, a list of every crate in it, and a signed record of where each
   file was built ([Check a download](INSTALL.md#check-a-download), B65).
+- **A new computer keeps the same files available offline as the old one.** Restoring a computer's folders
+  now brings its offline files and folders too, and downloads them in the background.
 
 ### Fixed
 
+- **A file saved just before the network went away** can be opened for writing again while offline. If the
+  answer after the upload was lost, it could give `Input/output error` (B422).
+- **A file deleted and saved again** just before a restart no longer gets a conflict copy with the same content
+  when the answer to its upload was lost (B423).
+- **A damaged database is refused at start** when a table or column is missing, with an error that says which.
+  It used to open and fail later (B56).
+- **A Drive that Proton refuses to open** is tried again less and less often, up to every half hour, instead of
+  every two minutes for good. Signing in or **Retry** still tries at once (B263).
 - **The client builds on musl**, which Alpine Linux uses.
 - **Video thumbnails** no longer download a video twice when the app asks again just as one is made (B413), and
   no longer stay off until a restart when ffmpeg was slow to start (B414).
@@ -70,6 +85,9 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Changed
 
+- **Downloads take less processor time.** Decrypting costs about a third of the time it did, and no longer
+  needs seven times the size of a block in memory (proton-sdk 0.19.2).
+- **Listing a folder with many files** opens their details on all processor cores (proton-sdk 0.19.2).
 - **Deleting a large folder in the mount** reaches Drive much sooner. Files whose deletion is still waiting when the
   folder itself is deleted go to the trash with it, in one request, and come back with it when it is restored.
 - **Deleting from a large folder just opened** is several times faster, and so is a listing of it with sizes. Each

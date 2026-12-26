@@ -381,9 +381,9 @@ fn fetch_or_recall_root(
                   "Proton answered, but My Files could not be opened; mounting from cache");
             Ok((root, start))
         }
-        None if start == Start::SessionExpired => Err(std::io::Error::other(format!(
-            "Proton refused the session ({err}); run `pdfs login`"
-        ))),
+        None if start == Start::SessionExpired => Err(std::io::Error::other(
+            pdfs_core::mountfail::SessionRefused(err),
+        )),
         None => Err(std::io::Error::other(pdfs_core::mountfail::RootLookup(err))),
     }
 }
@@ -471,6 +471,8 @@ pub(super) fn spawn_session(
         .notifier
         .set(KernelChannel::new(session.notifier(), core.root_ino()));
     core.session.session_live.store(true, Ordering::Release);
+    // The pins in this folder could not be found before it was in the tree.
+    core.recheck_all_pins();
     Ok(session)
 }
 

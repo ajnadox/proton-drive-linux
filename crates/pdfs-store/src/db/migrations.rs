@@ -5,7 +5,10 @@
 //! is already on disk somewhere, so a change here would silently diverge from
 //! what an existing install actually has. Add a new one instead.
 
-use rusqlite::OptionalExtension;
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+
+use rusqlite::{Connection, OptionalExtension};
 
 use super::Db;
 use pdfs_core::Result;
@@ -13,15 +16,16 @@ use pdfs_core::Result;
 /// Current schema version. Bump on every forward migration added below.
 pub(super) const SCHEMA_VERSION: i64 = 55;
 
+pub(super) const SYNC_STATE: &str =
+    "CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT);";
+
 impl Db {
     pub(super) fn migrate(&self) -> Result<()> {
         let mut conn = self.conn.lock();
 
         // `sync_state` is the key/value table holding `schema_version` and the
         // event cursor (later). Create it first so we can read the version.
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT);",
-        )?;
+        conn.execute_batch(SYNC_STATE)?;
 
         // Only a database with no tables yet is new. A version that is not
         // one a release wrote, or tables with no version, is corrupt metadata:
@@ -66,71 +70,85 @@ impl Db {
             )));
         }
         if current == SCHEMA_VERSION {
-            return Ok(());
+            return check_tables(&conn);
         }
 
         let tx = conn.transaction()?;
-        if current < 1 {
+        Self::upgrade(&tx, current + 1..=SCHEMA_VERSION)?;
+        tx.execute(
+            "INSERT INTO sync_state (key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [SCHEMA_VERSION.to_string()],
+        )?;
+        check_tables(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Run the migrations that lead to `versions`, over a database at the one
+    /// before them.
+    pub(super) fn upgrade(tx: &Connection, versions: RangeInclusive<i64>) -> Result<()> {
+        if versions.contains(&1) {
             tx.execute_batch(MIGRATION_V1)?;
         }
-        if current < 2 {
+        if versions.contains(&2) {
             tx.execute_batch(MIGRATION_V2)?;
         }
-        if current < 3 {
+        if versions.contains(&3) {
             tx.execute_batch(MIGRATION_V3)?;
         }
-        if current < 4 {
+        if versions.contains(&4) {
             tx.execute_batch(MIGRATION_V4)?;
         }
-        if current < 5 {
+        if versions.contains(&5) {
             tx.execute_batch(MIGRATION_V5)?;
         }
-        if current < 6 {
+        if versions.contains(&6) {
             tx.execute_batch(MIGRATION_V6)?;
         }
-        if current < 7 {
+        if versions.contains(&7) {
             tx.execute_batch(MIGRATION_V7)?;
         }
-        if current < 8 {
+        if versions.contains(&8) {
             tx.execute_batch(MIGRATION_V8)?;
         }
-        if current < 9 {
+        if versions.contains(&9) {
             tx.execute_batch(MIGRATION_V9)?;
         }
-        if current < 10 {
+        if versions.contains(&10) {
             tx.execute_batch(MIGRATION_V10)?;
         }
-        if current < 11 {
+        if versions.contains(&11) {
             tx.execute_batch(MIGRATION_V11)?;
         }
-        if current < 12 {
+        if versions.contains(&12) {
             tx.execute_batch(MIGRATION_V12)?;
         }
-        if current < 13 {
+        if versions.contains(&13) {
             tx.execute_batch(MIGRATION_V13)?;
         }
-        if current < 14 {
+        if versions.contains(&14) {
             tx.execute_batch(MIGRATION_V14)?;
         }
-        if current < 15 {
+        if versions.contains(&15) {
             tx.execute_batch(MIGRATION_V15)?;
         }
-        if current < 16 {
+        if versions.contains(&16) {
             tx.execute_batch(MIGRATION_V16)?;
         }
-        if current < 17 {
+        if versions.contains(&17) {
             tx.execute_batch(MIGRATION_V17)?;
         }
-        if current < 18 {
+        if versions.contains(&18) {
             tx.execute_batch(MIGRATION_V18)?;
         }
-        if current < 19 {
+        if versions.contains(&19) {
             tx.execute_batch(MIGRATION_V19)?;
         }
-        if current < 20 {
+        if versions.contains(&20) {
             tx.execute_batch(MIGRATION_V20)?;
         }
-        if current < 21 {
+        if versions.contains(&21) {
             // A V17-and-older fixture may carry only the tables its own test
             // cares about; there is nothing to reindex without `nodes`.
             let has_nodes: bool = tx.query_row(
@@ -142,7 +160,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V21)?;
             }
         }
-        if current < 22 {
+        if versions.contains(&22) {
             // Older fixtures (and a database that never grew a table because
             // its feature was never used) may be missing any of these, and an
             // index on an absent table is a hard error rather than a no-op.
@@ -160,7 +178,7 @@ impl Db {
             // order by `id`: it has only ever cost writes.
             tx.execute_batch("DROP INDEX IF EXISTS activity_time;")?;
         }
-        if current < 23 {
+        if versions.contains(&23) {
             // One last full rebuild of the local index, because from here on the
             // scan maintains it incrementally (`local_upsert_batch`) and so can
             // no longer repair a `local_fts` that drifted from `local_files`.
@@ -175,10 +193,10 @@ impl Db {
                 tx.execute_batch("INSERT INTO local_fts(local_fts) VALUES('rebuild');")?;
             }
         }
-        if current < 24 {
+        if versions.contains(&24) {
             tx.execute_batch(MIGRATION_V24)?;
         }
-        if current < 25 {
+        if versions.contains(&25) {
             // Same guard as V21: an old fixture may not have `nodes` at all,
             // and there is no path to materialise without it.
             let has_nodes: bool = tx.query_row(
@@ -190,7 +208,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V25)?;
             }
         }
-        if current < 26 {
+        if versions.contains(&26) {
             // Same guard as V22: a fixture that never exercised the queue may
             // not have `pending_op`, and altering an absent table is an error
             // rather than a no-op.
@@ -211,7 +229,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V26)?;
             }
         }
-        if current < 27 {
+        if versions.contains(&27) {
             // Same guards as V26, for the same two reasons: the table may not
             // exist in an old fixture, and a fixture rewound from the current
             // schema already has the column.
@@ -230,7 +248,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V27)?;
             }
         }
-        if current < 28 {
+        if versions.contains(&28) {
             // Same guards as V26/V27, for the same two reasons.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sync_entry') \
@@ -247,7 +265,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V28)?;
             }
         }
-        if current < 29 {
+        if versions.contains(&29) {
             // Same guards as V26/V27/V28: an old fixture may not have `trash`,
             // and a fixture rewound from the current schema already has the
             // column.
@@ -265,7 +283,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V29)?;
             }
         }
-        if current < 30 {
+        if versions.contains(&30) {
             // Same guards as V26-V29: the column may already be there on a
             // fixture rewound from the current schema, and a very old fixture
             // may not have `photos` at all.
@@ -283,7 +301,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V30)?;
             }
         }
-        if current < 31 {
+        if versions.contains(&31) {
             // Same guards as V26-V30.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = 'resolved_at'",
@@ -299,7 +317,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V31)?;
             }
         }
-        if current < 32 {
+        if versions.contains(&32) {
             // Data only, so safe to repeat; each table is guarded for a very
             // old fixture that never had it.
             for table in ["photos", "album_photos"] {
@@ -313,7 +331,7 @@ impl Db {
                 }
             }
         }
-        if current < 33 {
+        if versions.contains(&33) {
             // Same guards as V26-V31.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = 'place_id'",
@@ -329,7 +347,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V33)?;
             }
         }
-        if current < 34 {
+        if versions.contains(&34) {
             // Same guards as V26-V33.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = 'similar_hash'",
@@ -345,7 +363,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V34)?;
             }
         }
-        if current < 35 {
+        if versions.contains(&35) {
             // Same guards as V26-V34.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('trash') WHERE name = 'trashed_at'",
@@ -361,7 +379,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V35)?;
             }
         }
-        if current < 36 {
+        if versions.contains(&36) {
             // Same guards as V26-V35.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('nodes') WHERE name = 'lid'",
@@ -377,7 +395,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V36)?;
             }
         }
-        if current < 37 {
+        if versions.contains(&37) {
             // Same guards as V26-V36.
             let sql: Option<String> = tx
                 .query_row(
@@ -390,7 +408,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V37)?;
             }
         }
-        if current < 38 {
+        if versions.contains(&38) {
             // Same guards as V26-V37.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('pending_op') WHERE name = 'issue'",
@@ -406,7 +424,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V38)?;
             }
         }
-        if current < 39 {
+        if versions.contains(&39) {
             // Same guards as V26-V38.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('pending_op') WHERE name = 'lid'",
@@ -422,7 +440,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V39)?;
             }
         }
-        if current < 40 {
+        if versions.contains(&40) {
             // Same guards as V26-V39.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('nodes') WHERE name = 'parent_lid'",
@@ -438,7 +456,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V40)?;
             }
         }
-        if current < 41 {
+        if versions.contains(&41) {
             // Needs both tables; on a database that never had them there is
             // nothing to rewrite.
             let tables: i64 = tx.query_row(
@@ -451,7 +469,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V41)?;
             }
         }
-        if current < 42 {
+        if versions.contains(&42) {
             // Same guards as V26-V40.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('pending_op') WHERE name = 'sent_sha1'",
@@ -467,7 +485,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V42)?;
             }
         }
-        if current < 43 {
+        if versions.contains(&43) {
             let has_ops: bool = tx.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'pending_op'",
                 [],
@@ -477,7 +495,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V43)?;
             }
         }
-        if current < 44 {
+        if versions.contains(&44) {
             // Same guards as V26-V42.
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sync_entry') \
@@ -494,7 +512,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V44)?;
             }
         }
-        if current < 45 {
+        if versions.contains(&45) {
             let has_folders: bool = tx.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sync_folder'",
                 [],
@@ -517,7 +535,7 @@ impl Db {
                 }
             }
         }
-        if current < 46 {
+        if versions.contains(&46) {
             tx.execute_batch(MIGRATION_V46)?;
             let has_resolved: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('album_photos') WHERE name='resolved')",
@@ -528,7 +546,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V46_ALBUM_PHOTOS)?;
             }
         }
-        if current < 47 {
+        if versions.contains(&47) {
             let has_trash: bool = tx.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'trash'",
                 [],
@@ -538,7 +556,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V47)?;
             }
         }
-        if current < 48 {
+        if versions.contains(&48) {
             // The triggers need the tables they watch; a fixture may lack them.
             let has_sync: bool = tx.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
@@ -550,7 +568,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V48)?;
             }
         }
-        if current < 49 {
+        if versions.contains(&49) {
             let has_walk: bool = tx.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sync_walk'",
                 [],
@@ -570,7 +588,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V49)?;
             }
         }
-        if current < 50 {
+        if versions.contains(&50) {
             let has_folders: bool = tx.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sync_folder'",
                 [],
@@ -580,7 +598,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V50)?;
             }
         }
-        if current < 51 {
+        if versions.contains(&51) {
             let has_folders: bool = tx.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sync_folder'",
                 [],
@@ -590,7 +608,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V51)?;
             }
         }
-        if current < 52 {
+        if versions.contains(&52) {
             let has_intents: bool = tx.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sync_intent'",
                 [],
@@ -605,7 +623,7 @@ impl Db {
                 tx.execute_batch(MIGRATION_V52)?;
             }
         }
-        if current < 53 {
+        if versions.contains(&53) {
             let has_column: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sync_walk_item') WHERE name = 'document'",
                 [],
@@ -615,20 +633,65 @@ impl Db {
                 tx.execute_batch(MIGRATION_V53)?;
             }
         }
-        if current < 54 {
+        if versions.contains(&54) {
             tx.execute_batch(MIGRATION_V54)?;
         }
-        if current < 55 {
+        if versions.contains(&55) {
             tx.execute_batch(MIGRATION_V55)?;
         }
-        tx.execute(
-            "INSERT INTO sync_state (key, value) VALUES ('schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [SCHEMA_VERSION.to_string()],
-        )?;
-        tx.commit()?;
         Ok(())
     }
+}
+
+/// The tables a database at [`SCHEMA_VERSION`] has, a line each: the name, then
+/// its columns. `the_listed_tables_are_what_the_migrations_make` holds it to
+/// the migrations. A list, since running them all to compare with took 45 ms
+/// at every start.
+pub(super) const TABLES: &str = include_str!("tables.txt");
+
+/// Refuse a database that lacks a table or column its version has.
+///
+/// The version alone says nothing of the tables. Opened, such a database
+/// failed at the first query of what is missing, with the mount up and files
+/// being written (`docs/BUGS.md` B56). What it has beyond that is left alone.
+fn check_tables(conn: &Connection) -> Result<()> {
+    let have = tables(conn)?;
+    let mut missing = Vec::new();
+    for line in TABLES.lines() {
+        let mut names = line.split(' ');
+        let table = names.next().unwrap_or_default();
+        match have.get(table) {
+            None => missing.push(table.to_string()),
+            Some(columns) => missing.extend(
+                names
+                    .filter(|column| !columns.iter().any(|have| have == column))
+                    .map(|column| format!("{table}.{column}")),
+            ),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(pdfs_core::Error::Other(format!(
+        "database schema {SCHEMA_VERSION} is incomplete, without {}; refusing to open it to avoid corrupting user data",
+        missing.join(", ")
+    )))
+}
+
+/// The tables in `conn` with their columns, without SQLite's own and the ones
+/// a full-text index keeps for itself.
+pub(super) fn tables(conn: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.name, c.name FROM pragma_table_list t, pragma_table_info(t.name) c
+         WHERE t.schema = 'main' AND t.type IN ('table', 'virtual') AND t.name NOT LIKE 'sqlite_%'
+         ORDER BY t.name, c.name",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        tables.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    Ok(tables)
 }
 
 /// Schema v1: nodes + FTS5 trigram index + cache LRU. `sync_state` is created
