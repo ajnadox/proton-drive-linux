@@ -58,6 +58,21 @@ pub(crate) struct Daemon {
 }
 
 impl Daemon {
+    /// [`Self::start`], tried again for a while when the mount fails, as
+    /// `pdfs daemon` does. A first mount has no cached root and needs an answer
+    /// from Drive, which a bad link can lose.
+    pub(crate) fn start_retrying(dir: &Path, client: &FakeClient) -> io::Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match Self::start(dir, client.clone()) {
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                started => return started,
+            }
+        }
+    }
+
     /// Mount a daemon on the state under `dir`, creating it on the first start.
     /// A later start on the same `dir` is a restart: it finds the queue, the
     /// cache and the database the last run left.

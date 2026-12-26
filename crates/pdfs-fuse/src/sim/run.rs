@@ -161,7 +161,7 @@ impl Run {
     fn execute(&mut self, dir: &Path, rng: &mut Rng) -> Result<(), String> {
         for index in 0..self.profile.clients {
             let client = self.drive.client(rng.next_u64(), (self.profile.faults)());
-            let daemon = Daemon::start(&dir.join(format!("client{index}")), client)
+            let daemon = Daemon::start_retrying(&dir.join(format!("client{index}")), &client)
                 .map_err(|error| format!("client {index} did not mount: {error}"))?;
             let folder = daemon.mountpoint.join(owned_folder(index));
             std::fs::create_dir(&folder)
