@@ -28,6 +28,8 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Fixed
 
+- **A file saved just before the network went away** can be opened for writing again while offline. If the
+  answer after the upload was lost, it could give `Input/output error` (B422).
 - **A file deleted and saved again** just before a restart no longer gets a conflict copy with the same content
   when the answer to its upload was lost (B423).
 - **A damaged database is refused at start** when a table or column is missing, with an error that says which.

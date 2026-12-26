@@ -106,6 +106,7 @@ a live account since.
 
 | Entry | Title |
 |---|---|
+| [B422](#b422--a-new-revision-whose-size-was-not-read-back-cannot-be-opened-for-writing-offline) | A new revision whose size was not read back cannot be opened for writing offline |
 | [B423](#b423--a-file-deleted-and-made-again-around-a-restart-gets-a-conflict-copy) | A file deleted and made again around a restart gets a conflict copy |
 | [B56](#b56--database-schema-version-parsing-fails-open-high-13) | Database schema version parsing fails open (HIGH-13) |
 | [B263](#b263--a-mount-that-can-never-succeed-retries-every-5-s-and-tells-only-the-journal) | A mount that can never succeed retries every 5 s and tells only the journal |
@@ -647,6 +648,29 @@ uploads it.
 **Test:** `sim::daemon::tests::a_file_saved_during_the_switch_to_on_demand_is_kept`,
 `mirror::tests::an_eviction_deletes_only_what_is_on_drive` and
 `an_eviction_empties_a_folder_that_is_all_on_drive`.
+
+---
+
+### B422 — A new revision whose size was not read back cannot be opened for writing offline
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, looping the simulation `one_client_on_a_slow_link` (seed 354): 1 failure
+that 24 replays did not repeat. Writing over a file uploaded moments earlier answered
+`Input/output error`, and the log said "could not settle the size of the base for a write open".
+**Where:** `Drain::refresh_after_upload` in `crates/pdfs-vfs/src/drain/revision.rs`
+
+**Repro:**
+`sim::daemon::tests::a_revision_listed_before_it_is_read_back_opens_for_writing_offline`.
+
+**Cause.** B367, for a new revision of a file in place of a new file. After an upload the file is
+read back. When the link went down before that, the tree kept the revision before. The next listing
+had the new one, without a size, and `State::keep_revision_mtime` keeps a known size only for the
+same revision. The size was dropped, and with the link down again an open for writing failed.
+
+**Fix.** The upload already answers with the revision it sealed. When it cannot be read back, the
+tree's node gets that revision with the size and digest sent (`Drain::stamp_as_sent`), and the
+revision is recorded as this mount's own. The node keeps its time, which the cached content is
+under. A node that a newer write or another device's revision has changed meanwhile is left alone.
 
 ---
 

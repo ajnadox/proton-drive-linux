@@ -4974,6 +4974,87 @@ mod tests {
         }
     }
 
+    /// A daemon whose `f.txt` got the revision `bytes`, over an older one, with
+    /// the link going down before it was read back.
+    fn revised_unread(drive: &Arc<FakeDrive>, dir: &Path, bytes: &[u8]) -> Daemon {
+        let daemon = Daemon::start(dir, drive.client(1, Faults::lan())).unwrap();
+        let path = daemon.mountpoint.join("f.txt");
+        daemon.write_new(&path, b"older and longer").unwrap();
+        assert!(wait_until(Duration::from_secs(30), || {
+            daemon.drained() && drive.lookup("f.txt").is_some()
+        }));
+        daemon.client.drop_link_after_next_revision();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(wait_until(Duration::from_secs(30), || {
+            !daemon.client.is_online() && daemon.drained()
+        }));
+        daemon
+    }
+
+    #[test]
+    #[ignore = "mounts FUSE: run with `cargo test -p pdfs-fuse sim:: -- --ignored`"]
+    fn a_revision_listed_before_it_is_read_back_opens_for_writing_offline() {
+        // The upload landed and the link went down before it was read back, so
+        // the file still had the revision before here. The next listing had the
+        // new one, without a size, and nothing said that it was the one just
+        // uploaded: the size was dropped, and with the link down again the file
+        // could not be opened for writing (B422). Seen in
+        // `one_client_on_a_slow_link` seed 354.
+        let drive = FakeDrive::new();
+        let dir = scratch("unread-revision");
+        let daemon = revised_unread(&drive, &dir, b"second");
+        let path = daemon.mountpoint.join("f.txt");
+
+        // The link goes down again before the file's size is read.
+        let size_read = daemon
+            .client
+            .hold_next_read(&drive.lookup("f.txt").unwrap());
+        daemon.client.set_online(true);
+        list_again(&daemon);
+        // Nothing has to read the size when it is known.
+        wait_until(Duration::from_secs(3), || size_read.reached());
+        daemon.client.set_online(false);
+        drop(size_read);
+
+        let size = std::fs::metadata(&path).unwrap().len();
+        let written = write_at(&path, 6, b" and third").map_err(|e| e.to_string());
+        assert_eq!((size, written), (6, Ok(())));
+        daemon.client.set_online(true);
+        let whole = Entry::File(Arc::new(b"second and third".to_vec()));
+        assert!(
+            wait_until(Duration::from_secs(30), || {
+                daemon.drained() && drive.tree().get("f.txt") == Some(&whole)
+            }),
+            "{:?}",
+            drive.tree()
+        );
+        assert_eq!(drive.tree().len(), 1, "{:?}", drive.tree());
+
+        assert!(matches!(daemon.stop(), Ok(MountOutcome::Shutdown)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "mounts FUSE: run with `cargo test -p pdfs-fuse sim:: -- --ignored`"]
+    fn a_revision_never_read_back_gives_way_to_another_devices() {
+        // The size and bytes sent are the file's only while Drive still has the
+        // revision the upload sealed (B422).
+        let drive = FakeDrive::new();
+        let dir = scratch("unread-revision-rewritten");
+        let daemon = revised_unread(&drive, &dir, b"second");
+        let path = daemon.mountpoint.join("f.txt");
+
+        drive.device().write("f.txt", b"written on another device");
+        daemon.client.set_online(true);
+        list_again(&daemon);
+        assert!(wait_until(Duration::from_secs(30), || {
+            std::fs::read(&path).is_ok_and(|read| read == b"written on another device")
+        }));
+
+        assert!(matches!(daemon.stop(), Ok(MountOutcome::Shutdown)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[ignore = "mounts FUSE: run with `cargo test -p pdfs-fuse sim:: -- --ignored`"]
     fn a_created_file_never_read_back_takes_another_devices_revision() {
