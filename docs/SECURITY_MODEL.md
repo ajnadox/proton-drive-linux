@@ -83,7 +83,11 @@ operations, and the client only writes them to its local log.
 - The COPR packages are built by Fedora's COPR service from the tagged source and the vendored
   crates of the release, and are signed with the COPR project's own key.
 - The `.deb` and the `.tar.gz` are built by GitHub Actions from the tagged source, and are not
-  signed.
+  signed themselves.
+- The `.deb` adds an apt source for this project's releases, and the key that signs the list of
+  packages there. apt installs an update only if that signature and the checksum are right. Whoever
+  holds the key can publish an update, as with every apt source. Delete
+  `/etc/apt/sources.list.d/proton-drive-linux.sources` to go without it.
 - The AUR packages build from the tagged source or from `main`, or install the release binaries
   checked against their SHA-256 sums.
 - The Nix flake builds from source. The binary cache on Cachix holds builds made by CI.

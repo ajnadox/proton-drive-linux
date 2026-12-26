@@ -211,6 +211,12 @@ Steps 4 and 5 are shared by the apps of the suite and live in
 [proton-rs](https://github.com/narrrl/proton-rs/tree/main/.github/actions). `release.yml` pins a commit
 of them, and every other third-party action too. Dependabot proposes newer actions once a month.
 
+The key in the secret `GPG_PRIVATE_KEY` signs the `.rpm` and the apt repository, which the release also
+holds. The `.deb` installs its public half, so an install that gets no newer `.deb` before the key
+expires cannot update through apt any more. `packaging/apt/check-key.sh` therefore stops a release when
+the key has less than a year left. Extend it with `gpg --quick-set-expire <fingerprint> 5y`, and put the
+new `gpg --armor --export-secret-keys <fingerprint>` in the secret.
+
 To prepare a release:
 
 ```bash
