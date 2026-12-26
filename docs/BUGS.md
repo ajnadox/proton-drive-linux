@@ -47,27 +47,6 @@ original wording.
    it in the index in the same change.
 
 ```markdown
-### B423 — A file deleted and made again around a restart gets a conflict copy
-
-**Status:** Fixed (unverified)
-**Found:** 2026-12-26, `a_killed_daemon_loses_nothing_on_a_slow_link` seed 1, once in several runs on a busy machine
-**Where:** `Drain::create_local_node` and `Drain::adoptable_twin` in `crates/pdfs-vfs/src/drain/create.rs`
-
-**Repro:** Delete a file and save a new one under its name. Lose the answer to the new one's upload, and start the daemon
-again within a moment. Drive ends with the new file and a conflict copy with the same content. Nothing is lost.
-
-**Cause.** The retry finds the name taken and looks in the folder's listing for the file its first attempt made. Drive's
-listing is a moment behind, and still shows the deleted file under the name. A daemon that runs on knows that it
-deleted that one, but one just started does not, and took it for another device's.
-
-**Fix.** Drive's refusal says which file has the name (`ConflictLinkID`), and the retry looks at that one. If Drive cannot
-show it yet, the retry waits, for a minute at most. The listing is used only when the refusal names nothing.
-
-**Test:** `sim::daemon::tests::a_create_retried_while_the_file_before_it_is_still_listed_is_not_a_conflict`. The fake Drive
-now names the file too, as Drive does.
-
----
-
 ### B196 — What the user sees, in one line
 
 **Status:** Open
@@ -107,6 +86,7 @@ a live account since.
 | Entry | Title |
 |---|---|
 | [B422](#b422--a-new-revision-whose-size-was-not-read-back-cannot-be-opened-for-writing-offline) | A new revision whose size was not read back cannot be opened for writing offline |
+| [B424](#b424--a-file-moved-into-a-folder-and-back-out-is-deleted-with-the-folder) | A file moved into a folder and back out is deleted with the folder |
 | [B423](#b423--a-file-deleted-and-made-again-around-a-restart-gets-a-conflict-copy) | A file deleted and made again around a restart gets a conflict copy |
 | [B56](#b56--database-schema-version-parsing-fails-open-high-13) | Database schema version parsing fails open (HIGH-13) |
 | [B263](#b263--a-mount-that-can-never-succeed-retries-every-5-s-and-tells-only-the-journal) | A mount that can never succeed retries every 5 s and tells only the journal |
@@ -648,6 +628,57 @@ uploads it.
 **Test:** `sim::daemon::tests::a_file_saved_during_the_switch_to_on_demand_is_kept`,
 `mirror::tests::an_eviction_deletes_only_what_is_on_drive` and
 `an_eviction_empties_a_folder_that_is_all_on_drive`.
+
+---
+
+### B424 — A file moved into a folder and back out is deleted with the folder
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, `a_killed_daemon_loses_nothing_on_a_slow_link` seed 302852. No kill is needed
+**Where:** `drop_doomed_ops` and `MOVES_ACROSS_FOLDER` in `crates/pdfs-store/src/db/ops.rs`
+
+**Repro:** Move a file into a folder, edit it, move it back out and delete the folder, all before Drive has answered the
+first move. The file is in the trash on Drive, inside the folder, and without the edit. Its row here stays, so the
+mount lists a file it cannot read.
+
+**Cause.** Three gaps.
+
+- The first move is on the wire, so the second one is queued behind it. Deleting the folder drops what is queued for the
+  files in it, and took the first move for a sign that the file is there. The second move and the edit went.
+- The folder's trash waits for the moves out of it. The second move says it starts where Drive had the file, which is not
+  the folder as long as the first move is unanswered. Nothing held the trash back.
+- When the first move's answer is lost, the second takes its place, and nothing said that Drive may have made the first.
+
+The first gap also dropped the move of a file deleted with its new folder. The file stayed where it was on Drive.
+
+**Fix.** A move into the folder no longer decides that the file is in it. The trash also waits for the moves into the folder. A
+move notes where it is sent, as a create does, and the one that takes its place keeps the note until one of them lands.
+
+**Test:** `sim::daemon::tests::a_file_moved_back_out_of_a_folder_is_not_deleted_with_it`, with a late and a lost answer, and
+the db tests `deleting_a_folder_keeps_what_is_queued_for_a_file_moved_back_out`,
+`a_move_out_that_replaces_an_unanswered_move_in_holds_the_folder` and
+`a_move_into_a_deleted_folder_lands_before_the_folder_goes`.
+
+---
+
+### B423 — A file deleted and made again around a restart gets a conflict copy
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, `a_killed_daemon_loses_nothing_on_a_slow_link` seed 1, once in several runs on a busy machine
+**Where:** `Drain::create_local_node` and `Drain::adoptable_twin` in `crates/pdfs-vfs/src/drain/create.rs`
+
+**Repro:** Delete a file and save a new one under its name. Lose the answer to the new one's upload, and start the daemon
+again within a moment. Drive ends with the new file and a conflict copy with the same content. Nothing is lost.
+
+**Cause.** The retry finds the name taken and looks in the folder's listing for the file its first attempt made. Drive's
+listing is a moment behind, and still shows the deleted file under the name. A daemon that runs on knows that it
+deleted that one, but one just started does not, and took it for another device's.
+
+**Fix.** Drive's refusal says which file has the name (`ConflictLinkID`), and the retry looks at that one. If Drive cannot
+show it yet, the retry waits, for a minute at most. The listing is used only when the refusal names nothing.
+
+**Test:** `sim::daemon::tests::a_create_retried_while_the_file_before_it_is_still_listed_is_not_a_conflict`. The fake Drive
+now names the file too, as Drive does.
 
 ---
 
@@ -5903,7 +5934,7 @@ below 32 KiB/s. Without a cap, or with a generous one, the deadline is unchanged
 **Status:** Fixed, not verified live
 **Found:** 2026-10-16, architecture audit (`FINDINGS.md` 1.14).
 **Where:** `adoptable` and `Core::first_sent` in `crates/pdfs-fuse/src/drain.rs`;
-`note_create_target`, `create_first_sent` and `parse_sent_to` in
+`note_send_target`, `create_first_sent` and `parse_sent_to` in
 `crates/pdfs-core/src/db/ops.rs`
 
 **Repro:** Offline, create an empty file `notes.txt` in the mount. Before this machine goes

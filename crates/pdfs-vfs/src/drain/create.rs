@@ -535,7 +535,7 @@ impl<H: DrainHost> Drain<'_, H> {
         name: &str,
     ) -> DrainResult<CreatedNode> {
         self.db
-            .note_create_target(op.id, &parent.to_string(), name, now_millis())?;
+            .note_send_target(op.id, &parent.to_string(), name, now_millis())?;
         match op.kind == OP_MKDIR {
             true => Ok(CreatedNode::known_by_uid(self.host.block_on_bounded(
                 self.drive.create_folder(parent, name, Some(now_secs())),

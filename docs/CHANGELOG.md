@@ -28,6 +28,8 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Fixed
 
+- **A file moved into a folder and back out is no longer deleted with the folder.** If the folder was deleted before
+  Drive had answered the first move, the file went to the trash with it and its last edit was lost (B424).
 - **A file saved just before the network went away** can be opened for writing again while offline. If the
   answer after the upload was lost, it could give `Input/output error` (B422).
 - **A file deleted and saved again** just before a restart no longer gets a conflict copy with the same content
