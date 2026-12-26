@@ -4,7 +4,7 @@ pkgname=proton-drive-for-linux-bin
 pkgver=4.5.0
 pkgrel=1
 pkgdesc="Unofficial Proton Drive client: FUSE files-on-demand mount, CLI, GTK4 app, tray (binaries)"
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url="https://proton-drive.narl.io"
 _repo="https://github.com/narrrl/proton-drive-linux"
 license=('MIT')
@@ -28,11 +28,14 @@ _tag="v$pkgver"
 # The release tarball holds the binaries and everything installed around them
 # (desktop files, icon, user service, translations, completions) in a /usr-like
 # tree under one directory.
-source=("proton-drive-linux-$pkgver-x86_64.tar.gz::$_repo/releases/download/$_tag/proton-drive-linux-$pkgver-x86_64.tar.gz")
-sha256sums=('e93d21e06e77b4ba89baba9f70a83c6f564a0d80e69ce9879f9b5d5dffb072c5')
+source_x86_64=("proton-drive-linux-$pkgver-x86_64.tar.gz::$_repo/releases/download/$_tag/proton-drive-linux-$pkgver-x86_64.tar.gz")
+source_aarch64=("proton-drive-linux-$pkgver-aarch64.tar.gz::$_repo/releases/download/$_tag/proton-drive-linux-$pkgver-aarch64.tar.gz")
+# update.sh fills in both at each release; 4.5.0 had no aarch64 tarball.
+sha256sums_x86_64=('e93d21e06e77b4ba89baba9f70a83c6f564a0d80e69ce9879f9b5d5dffb072c5')
+sha256sums_aarch64=('SKIP')
 
 package() {
-  cd "$srcdir/proton-drive-linux-$pkgver-x86_64"
+  cd "$srcdir/proton-drive-linux-$pkgver-$CARCH"
   local exe
   for exe in pdfs pdfs-tray pdfs-app pdfs-prompt; do
     install -Dm755 "bin/$exe" "$pkgdir/usr/bin/$exe"

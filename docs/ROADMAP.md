@@ -43,7 +43,7 @@ folder takes them along, and it takes 3 s (`removing_a_folder_of_a_thousand_file
 | Item | State | Notes |
 |---|---|---|
 | Protect queued changes at shutdown | Done, live check owed | The daemon holds a logind shutdown inhibitor while the queue holds changes it can send, signing out warns with the count, and `pdfs sync flush` waits for the queue (B66) |
-| Restore pins from the machine profile | Not started | `profile.json` records pins; `pdfs sync restore` does not apply them yet |
+| Restore pins from the machine profile | Done, live check owed | `pdfs sync restore` on a new computer keeps offline what the old one kept, and the pin keeper finds the files on Drive |
 | Profile backup health | Not started | A failed profile upload is a `WARN` in the log and nothing in the app (B68) |
 | Rotated credentials survive a keyring failure | Done, live check owed | A renewed login the keyring refuses is retried until it is saved, and waits in the kernel keyring until then (B61) |
 | Restore never picks a new device silently | Open | Ask when the machine's device is ambiguous after a loss of local state (B67) |

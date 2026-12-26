@@ -7,12 +7,15 @@
 # build with `--features pdfs-cli/axion,pdfs-gui/axion`. Both install the
 # same files, so the Axion package conflicts with the Proton one. The Axion
 # package is released from narrrl/axion-drive-linux.
+# The architecture is the build host's (dpkg --print-architecture), as the
+# binaries are built on it.
+#
 # With APT_KEYRING set to a binary OpenPGP keyring (gpg --export), the package
 # also installs the project's apt source and that key: apt then brings every
 # release from the flat repository packaging/apt/build-repo.sh publishes with
 # the GitHub release, like any other package update, and the app's own update
 # check stays quiet. The source is a conffile, so removing it is kept.
-# Writes <output dir>/<package>_<version>_amd64.deb and prints its path.
+# Writes <output dir>/<package>_<version>_<arch>.deb and prints its path.
 set -euo pipefail
 
 if [ $# -lt 3 ] || [ $# -gt 4 ]; then
@@ -24,6 +27,7 @@ version="$2"
 out="$3"
 package="${4:-proton-drive-linux}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+arch="$(dpkg --print-architecture)"
 
 case "$package" in
   proton-drive-linux)
@@ -116,7 +120,7 @@ Package: $package
 Version: $version
 Section: utils
 Priority: optional
-Architecture: amd64
+Architecture: $arch
 Maintainer: Nils Pukropp <contact@narl.io>
 Depends: polkitd, fuse3, libgtk-4-1 (>= 4.12.0), libadwaita-1-0 (>= 1.5.0), libsecret-1-0, libwebkitgtk-6.0-4, libimage-exiftool-perl
 ${relations}Installed-Size: ${installed_size}
@@ -125,6 +129,6 @@ Description: $description
 EOF
 
 mkdir -p "$out"
-file="$(cd "$out" && pwd)/${package}_${version}_amd64.deb"
+file="$(cd "$out" && pwd)/${package}_${version}_${arch}.deb"
 dpkg-deb --build "$deb" "$file" >&2
 echo "$file"
