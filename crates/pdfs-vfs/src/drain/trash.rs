@@ -210,8 +210,7 @@ impl<H: DrainHost> Drain<'_, H> {
         if targets.is_empty() {
             return Ok(false);
         }
-        let since = now_millis().saturating_sub(self.first_sent(op));
-        if since >= UNLISTED_CREATE_WAIT.as_millis() as i64 {
+        if !self.sent_lately(op) {
             return Ok(false);
         }
         for (parent, name) in targets {
@@ -244,6 +243,13 @@ impl<H: DrainHost> Drain<'_, H> {
             }
         }
         Ok(false)
+    }
+
+    /// Whether create `op` was first sent less than [`UNLISTED_CREATE_WAIT`]
+    /// ago, so that Drive may not show yet what it made.
+    pub fn sent_lately(&self, op: &PendingOp) -> bool {
+        let since = now_millis().saturating_sub(self.first_sent(op));
+        since < UNLISTED_CREATE_WAIT.as_millis() as i64
     }
 
     /// Whether a live node in `parent` is listed under `name`: `Some(true)`

@@ -47,6 +47,27 @@ original wording.
    it in the index in the same change.
 
 ```markdown
+### B423 — A file deleted and made again around a restart gets a conflict copy
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, `a_killed_daemon_loses_nothing_on_a_slow_link` seed 1, once in several runs on a busy machine
+**Where:** `Drain::create_local_node` and `Drain::adoptable_twin` in `crates/pdfs-vfs/src/drain/create.rs`
+
+**Repro:** Delete a file and save a new one under its name. Lose the answer to the new one's upload, and start the daemon
+again within a moment. Drive ends with the new file and a conflict copy with the same content. Nothing is lost.
+
+**Cause.** The retry finds the name taken and looks in the folder's listing for the file its first attempt made. Drive's
+listing is a moment behind, and still shows the deleted file under the name. A daemon that runs on knows that it
+deleted that one, but one just started does not, and took it for another device's.
+
+**Fix.** Drive's refusal says which file has the name (`ConflictLinkID`), and the retry looks at that one. If Drive cannot
+show it yet, the retry waits, for a minute at most. The listing is used only when the refusal names nothing.
+
+**Test:** `sim::daemon::tests::a_create_retried_while_the_file_before_it_is_still_listed_is_not_a_conflict`. The fake Drive
+now names the file too, as Drive does.
+
+---
+
 ### B196 — What the user sees, in one line
 
 **Status:** Open
@@ -86,6 +107,7 @@ a live account since.
 
 | Entry | Title |
 |---|---|
+| [B423](#b423--a-file-deleted-and-made-again-around-a-restart-gets-a-conflict-copy) | A file deleted and made again around a restart gets a conflict copy |
 | [B56](#b56--database-schema-version-parsing-fails-open-high-13) | Database schema version parsing fails open (HIGH-13) |
 | [B414](#b414--a-slow-start-of-ffmpeg-turns-video-thumbnails-off) | A slow start of ffmpeg turns video thumbnails off |
 | [B413](#b413--a-thumbnail-just-made-is-made-again) | A thumbnail just made is made again |

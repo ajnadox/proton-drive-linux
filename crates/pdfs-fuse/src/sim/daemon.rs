@@ -6344,6 +6344,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file was deleted and made again, the answer to the new one's create
+    /// was lost, and the daemon was started again. The retry found the name
+    /// taken and the deleted file still listed under it, took that one for
+    /// someone else's, and landed as a conflict copy (B423).
+    #[test]
+    #[ignore = "mounts FUSE: run with `cargo test -p pdfs-fuse sim:: -- --ignored`"]
+    fn a_create_retried_while_the_file_before_it_is_still_listed_is_not_a_conflict() {
+        let drive = FakeDrive::new();
+        let dir = scratch("lost-create-reply-old-listed");
+        let daemon = Daemon::start(&dir, drive.client(1, Faults::lan())).unwrap();
+        let path = daemon.mountpoint.join("f.txt");
+        let drained = |daemon: &Daemon| daemon.pending().is_ok_and(|items| items.is_empty());
+
+        daemon.write_new(&path, b"first").unwrap();
+        assert!(wait_until(Duration::from_secs(30), || {
+            drained(&daemon) && drive.tree().contains_key("f.txt")
+        }));
+        daemon.client.set_faults(Faults {
+            listing_lag: Duration::from_secs(12),
+            ..Faults::lan()
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert!(wait_until(Duration::from_secs(30), || {
+            drained(&daemon) && drive.tree().is_empty()
+        }));
+        daemon.client.lose_reply_to_next_create();
+        daemon.write_new(&path, b"second").unwrap();
+        assert!(wait_until(Duration::from_secs(30), || {
+            drive.tree().contains_key("f.txt")
+        }));
+        daemon.client.set_online(false);
+        let daemon = daemon.restart().unwrap();
+        daemon.client.set_online(true);
+        assert!(
+            wait_until(Duration::from_secs(60), || drained(&daemon)),
+            "{:?}",
+            daemon.pending()
+        );
+        assert_eq!(
+            crate::sim::run::contents(drive.tree()),
+            [("f.txt".to_string(), Some(b"second".to_vec()))].into(),
+        );
+
+        assert!(matches!(daemon.stop(), Ok(MountOutcome::Shutdown)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[ignore = "mounts FUSE: run with `cargo test -p pdfs-fuse sim:: -- --ignored`"]
     fn a_file_renamed_and_deleted_after_its_create_lost_its_answer_leaves_nothing() {
