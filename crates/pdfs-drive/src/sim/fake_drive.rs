@@ -349,11 +349,8 @@ impl Server {
         if !self.is_folder(parent) {
             return Err(api(ResponseCode::DoesNotExist, "parent folder not found"));
         }
-        if self.live_child_named(parent, name).is_some() {
-            return Err(api(
-                ResponseCode::AlreadyExists,
-                "a file or folder with that name already exists",
-            ));
+        if let Some(holder) = self.live_child_named(parent, name) {
+            return Err(name_taken_by(&holder));
         }
         self.make_room(content.len())?;
         let uid = self.mint_uid();
@@ -1730,11 +1727,8 @@ impl DriveApi for FakeClient {
             if !server.is_folder(parent_uid) {
                 return Err(api(ResponseCode::DoesNotExist, "parent folder not found"));
             }
-            if server.live_child_named(parent_uid, name).is_some() {
-                return Err(api(
-                    ResponseCode::AlreadyExists,
-                    "a file or folder with that name already exists",
-                ));
+            if let Some(holder) = server.live_child_named(parent_uid, name) {
+                return Err(name_taken_by(&holder));
             }
             let uid = server.mint_uid();
             let now = now_secs();
@@ -2362,6 +2356,19 @@ fn read_all(reader: &mut (dyn Read + Send)) -> Result<Vec<u8>> {
 
 fn io_error(error: std::io::Error) -> ProtonError {
     ProtonError::invalid_operation(format!("local i/o: {error}"))
+}
+
+/// The answer to a create under a name that is taken. Drive says which node
+/// has it.
+fn name_taken_by(holder: &NodeUid) -> ProtonError {
+    let mut error = api(
+        ResponseCode::AlreadyExists,
+        "a file or folder with that name already exists",
+    );
+    if let ProtonError::Api(error) = &mut error {
+        error.details = Some(serde_json::json!({ "ConflictLinkID": holder.link_id.to_string() }));
+    }
+    error
 }
 
 fn api(code: ResponseCode, message: &str) -> ProtonError {
