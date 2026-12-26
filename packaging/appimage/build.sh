@@ -12,7 +12,8 @@
 # should bundle (the release packs it on Debian 13, whose GTK the stylesheet
 # needs; see the appimage job in .github/workflows/release.yml), with
 # WebKitGTK 6 and zsyncmake (the zsync package) installed.
-# Writes <output dir>/<package>-<version>-x86_64.AppImage and its .zsync and
+# The architecture is the build host's (uname -m), x86_64 or aarch64.
+# Writes <output dir>/<package>-<version>-<arch>.AppImage and its .zsync and
 # prints the AppImage's path.
 set -euo pipefail
 
@@ -29,6 +30,7 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # repository the workflow runs in, so a fork's AppImages update from the fork.
 gh_repo="${GITHUB_REPOSITORY:-narrrl/proton-drive-linux}"
 id=io.narl.proton-drive-linux
+arch="$(uname -m)"
 
 # The pinned appimagetool does not bundle zsyncmake, which writes the .zsync.
 command -v zsyncmake >/dev/null || {
@@ -55,12 +57,26 @@ dl() {
   }
   chmod +x "$tools/$1"
 }
-dl linuxdeploy-x86_64.AppImage \
-  https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage \
-  c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
-dl linuxdeploy-plugin-appimage-x86_64.AppImage \
-  https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-x86_64.AppImage \
-  992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3
+case "$arch" in
+  x86_64)
+    linuxdeploy_sum=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+    plugin_sum=992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3
+    ;;
+  aarch64)
+    linuxdeploy_sum=620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
+    plugin_sum=83c292149274965a865dcd44c135cfca8ba28c6b7de3eb628d4b8b5f248af17c
+    ;;
+  *)
+    echo "error: no AppImage tools pinned for $arch" >&2
+    exit 1
+    ;;
+esac
+dl "linuxdeploy-$arch.AppImage" \
+  "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-$arch.AppImage" \
+  "$linuxdeploy_sum"
+dl "linuxdeploy-plugin-appimage-$arch.AppImage" \
+  "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-$arch.AppImage" \
+  "$plugin_sum"
 dl linuxdeploy-plugin-gtk.sh \
   https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/7a3fbc31a9e5075073ff8790f26effbac5f84453/linuxdeploy-plugin-gtk.sh \
   b0f4cbc684a0103a9651f0955b635eaea0096b3a66c0f5a2c2aa337960375171
@@ -101,7 +117,7 @@ rm -f "$app/usr/$webkit_rel/MiniBrowser"
 # the patched copy of libwebkitgtk.
 (
   cd "$work"
-  DEPLOY_GTK_VERSION=4 linuxdeploy-x86_64.AppImage --appdir "$app" \
+  DEPLOY_GTK_VERSION=4 "linuxdeploy-$arch.AppImage" --appdir "$app" \
     -e "$app/usr/bin/pdfs" -e "$app/usr/bin/pdfs-app" \
     -e "$app/usr/bin/pdfs-tray" -e "$app/usr/bin/pdfs-prompt" \
     --deploy-deps-only "$app/usr/$webkit_rel" \
@@ -127,11 +143,11 @@ done
 
 # Pack it, with the update information Gear Lever and Haul read
 # from the AppImage's .upd_info section to find and zsync newer releases.
-name="$package-$version-x86_64.AppImage"
-export LDAI_UPDATE_INFORMATION="gh-releases-zsync|${gh_repo%%/*}|${gh_repo##*/}|latest|$package-*x86_64.AppImage.zsync"
+name="$package-$version-$arch.AppImage"
+export LDAI_UPDATE_INFORMATION="gh-releases-zsync|${gh_repo%%/*}|${gh_repo##*/}|latest|$package-*$arch.AppImage.zsync"
 export LDAI_OUTPUT="$name"
 export VERSION="$version"
-(cd "$work" && linuxdeploy-plugin-appimage-x86_64.AppImage --appdir "$app")
+(cd "$work" && "linuxdeploy-plugin-appimage-$arch.AppImage" --appdir "$app")
 
 mv -f "$work/$name" "$work/$name.zsync" "$out/"
 echo "$out/$name"
