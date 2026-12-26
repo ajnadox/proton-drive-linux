@@ -173,6 +173,7 @@ jobs:
         run: |
           if [ -n "$GPG_PRIVATE_KEY" ] && [ -n "$GPG_KEY_NAME" ]; then
             echo "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --import
+            packaging/apt/check-key.sh "$GPG_KEY_NAME"
             gpg --export "$GPG_KEY_NAME" > "$RUNNER_TEMP/proton-drive-linux.gpg"
             echo "APT_KEYRING=$RUNNER_TEMP/proton-drive-linux.gpg" >> "$GITHUB_ENV"
           else
@@ -474,7 +475,7 @@ jobs:
       # Adds the list of crates and SHA256SUMS, and attests that this workflow
       # built the files, so that `gh attestation verify` can tell.
       - name: Checksums, SBOM and provenance
-        uses: narrrl/proton-rs/.github/actions/release-files@f6936ef67a779218de728ba3ee92800e4e53abf9
+        uses: narrrl/proton-rs/.github/actions/release-files@9c25bfcfd50f37a2bce5915c75bb1a60d460c0e3
         with:
           directory: dist
           name: proton-drive-linux
@@ -511,7 +512,7 @@ jobs:
       contents: read
       attestations: read
     steps:
-      - uses: narrrl/proton-rs/.github/actions/release-check@f6936ef67a779218de728ba3ee92800e4e53abf9
+      - uses: narrrl/proton-rs/.github/actions/release-check@9c25bfcfd50f37a2bce5915c75bb1a60d460c0e3
         with:
           tag: ${{ github.ref_name }}
 
