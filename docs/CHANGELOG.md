@@ -24,6 +24,8 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Fixed
 
+- **A file saved just before the network went away** can be opened for writing again while offline. If the
+  answer after the upload was lost, it could give `Input/output error` (B422).
 - **The client builds on musl**, which Alpine Linux uses.
 - **Video thumbnails** no longer download a video twice when the app asks again just as one is made (B413), and
   no longer stay off until a restart when ffmpeg was slow to start (B414).

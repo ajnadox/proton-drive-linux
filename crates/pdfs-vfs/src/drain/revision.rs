@@ -721,6 +721,7 @@ impl<H: DrainHost> Drain<'_, H> {
                     });
                     if let Some((mtime, size)) = stamp {
                         adopt(mtime, size);
+                        self.stamp_as_sent(uid, &sent, replaced, (mtime, size));
                     }
                 }
                 self.release_pending(uid, blob);
@@ -749,18 +750,7 @@ impl<H: DrainHost> Drain<'_, H> {
             // change and does not fork (B70 layer B; consulted in
             // `revision_conflict`).
             if let Some(rev) = node_revision_id(&node) {
-                // In the table, not in memory: losing it at shutdown reopened
-                // the fork window B70 layer B closed, for the first drain
-                // after a restart.
-                if let Err(e) = self
-                    .db
-                    .set_own_sealed_rev(&uid.to_string(), &rev, now_millis())
-                {
-                    warn!(%uid, error = %e, "persisting our sealed revision failed");
-                } else if let Err(e) = self.db.clear_sent_uploads(&uid.to_string()) {
-                    // The id says it from here on.
-                    debug!(%uid, error = %e, "clearing the notes of sent uploads failed");
-                }
+                self.note_own_revision(uid, &rev);
             }
             // A write open from here until the tree has the node takes it as
             // its base: the blob it would have copied is let go of below, and
@@ -775,6 +765,78 @@ impl<H: DrainHost> Drain<'_, H> {
         self.place_landed(uid, &node, placed, renaming);
         self.state.landed.lock().remove(uid);
         Some(node)
+    }
+
+    /// Record `revision` of `uid` as one this mount sealed.
+    fn note_own_revision(&self, uid: &NodeUid, revision: &str) {
+        // In the table, not in memory: losing it at shutdown reopened the fork
+        // window B70 layer B closed, for the first drain after a restart.
+        if let Err(e) = self
+            .db
+            .set_own_sealed_rev(&uid.to_string(), revision, now_millis())
+        {
+            warn!(%uid, error = %e, "persisting our sealed revision failed");
+        } else if let Err(e) = self.db.clear_sent_uploads(&uid.to_string()) {
+            // The id says it from here on.
+            debug!(%uid, error = %e, "clearing the notes of sent uploads failed");
+        }
+    }
+
+    /// Give the tree's node the revision, size and digest of an upload that
+    /// landed and could not be read back.
+    ///
+    /// The tree still named the revision before. The next listing had the new
+    /// one, without a size, and nothing said it was the content already here
+    /// ([`State::keep_revision_mtime`]): the size was dropped, and the file
+    /// could not be opened for writing until Drive was asked (`docs/BUGS.md`
+    /// B422). The tree keeps its own time, which the cached content is under.
+    ///
+    /// `stamp` is the time and size the tree had for this upload. A node at
+    /// another one has a newer write's, queued meanwhile, and is left alone.
+    fn stamp_as_sent(
+        &self,
+        uid: &NodeUid,
+        sent: &Sent<'_>,
+        replaced: Option<String>,
+        stamp: (i64, u64),
+    ) {
+        self.note_own_revision(uid, sent.revision);
+        let mut stamped = None;
+        self.with_tree(|st| {
+            let Some(entry) = st.by_uid.get(uid).and_then(|ino| st.entries.get(ino)) else {
+                return;
+            };
+            if (entry.node.modification_time, node_size(&entry.node)) != stamp {
+                return;
+            }
+            let parent = entry.parent;
+            let mut node = entry.node.clone();
+            let NodeKind::File {
+                active_revision_id,
+                claimed_size,
+                content_sha1,
+                ..
+            } = &mut node.kind
+            else {
+                return;
+            };
+            // A listing taken meanwhile may have found another device's
+            // revision.
+            let known = active_revision_id.as_deref();
+            if known.is_some() && known != replaced.as_deref() && known != Some(sent.revision) {
+                return;
+            }
+            *active_revision_id = Some(sent.revision.to_string());
+            *claimed_size = Some(sent.len as i64);
+            *content_sha1 = Some(sent.sha1.to_string());
+            st.intern(parent, node.clone());
+            stamped = Some(node);
+        });
+        let Some(node) = stamped else {
+            return;
+        };
+        self.writes.note_sealed(&node, replaced);
+        self.rebase_open_writes(uid, &node);
     }
 
     /// Put a node whose upload just landed into the tree, unless a newer write

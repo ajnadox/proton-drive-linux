@@ -487,6 +487,7 @@ impl FakeDrive {
             hold_event: Mutex::new(None),
             hold_landing: Mutex::new(None),
             drop_after_create: AtomicBool::new(false),
+            drop_after_revision: AtomicBool::new(false),
             drop_trash: AtomicBool::new(false),
             lose_create_reply: AtomicBool::new(false),
             hold_create_reply: Mutex::new(None),
@@ -819,6 +820,8 @@ struct ClientInner {
     hold_any_landing: AtomicBool,
     /// Set by [`FakeClient::drop_link_after_next_create`].
     drop_after_create: AtomicBool,
+    /// Set by [`FakeClient::drop_link_after_next_revision`].
+    drop_after_revision: AtomicBool,
     /// Set by [`FakeClient::drop_next_trash`].
     drop_trash: AtomicBool,
     /// Set by [`FakeClient::lose_reply_to_next_create`].
@@ -932,6 +935,13 @@ impl FakeClient {
     /// back on waits for [`is_online`](Self::is_online) to say it went down.
     pub fn drop_link_after_next_create(&self) {
         self.0.drop_after_create.store(true, Ordering::SeqCst);
+    }
+
+    /// Take the link down as soon as the next revision of a file has been
+    /// answered, as [`drop_link_after_next_create`](Self::drop_link_after_next_create)
+    /// does for a create.
+    pub fn drop_link_after_next_revision(&self) {
+        self.0.drop_after_revision.store(true, Ordering::SeqCst);
     }
 
     /// Make the next file create on Drive and lose its answer, as a link that
@@ -1482,6 +1492,9 @@ impl FakeClient {
         };
         if self.0.lose_revision_reply.swap(false, Ordering::SeqCst) {
             return Err(no_answer());
+        }
+        if self.0.drop_after_revision.swap(false, Ordering::SeqCst) {
+            self.set_online(false);
         }
         if self.0.lose_revision_read_back.swap(false, Ordering::SeqCst) {
             *self.0.lose_read.lock() = Some(file_uid.clone());
