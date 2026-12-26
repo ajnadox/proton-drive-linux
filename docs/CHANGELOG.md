@@ -28,6 +28,8 @@ scratch (user data in `staging/` and `recovery/` is never touched by this).
 
 ### Fixed
 
+- **A file deleted and saved again** just before a restart no longer gets a conflict copy with the same content
+  when the answer to its upload was lost (B423).
 - **A damaged database is refused at start** when a table or column is missing, with an error that says which.
   It used to open and fail later (B56).
 - **A Drive that Proton refuses to open** is tried again less and less often, up to every half hour, instead of

@@ -58,6 +58,21 @@ pub(crate) struct Daemon {
 }
 
 impl Daemon {
+    /// [`Self::start`], tried again for a while when the mount fails, as
+    /// `pdfs daemon` does. A first mount has no cached root and needs an answer
+    /// from Drive, which a bad link can lose.
+    pub(crate) fn start_retrying(dir: &Path, client: &FakeClient) -> io::Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match Self::start(dir, client.clone()) {
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                started => return started,
+            }
+        }
+    }
+
     /// Mount a daemon on the state under `dir`, creating it on the first start.
     /// A later start on the same `dir` is a restart: it finds the queue, the
     /// cache and the database the last run left.
@@ -5746,23 +5761,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Copy to `to` what a daemon in `from` leaves if it is killed now.
+    /// Copy to `to` what a daemon in `from` leaves if it is killed now. The
+    /// daemon still runs and may write meanwhile, and a copy of two moments is
+    /// what no kill leaves, so one that saw a change is made again.
     fn copy_state(from: &Path, to: &Path) {
-        fn copy(from: &Path, to: &Path) {
-            std::fs::create_dir_all(to).unwrap();
-            for entry in std::fs::read_dir(from).unwrap() {
-                let entry = entry.unwrap();
-                let to = to.join(entry.file_name());
-                match entry.file_type().unwrap().is_dir() {
-                    true => copy(&entry.path(), &to),
-                    false => drop(std::fs::copy(entry.path(), to).unwrap()),
+        type Seen = std::collections::BTreeMap<PathBuf, (bool, u64, std::time::SystemTime)>;
+        fn list(path: &Path, seen: &mut Seen) -> io::Result<()> {
+            let meta = std::fs::metadata(path)?;
+            seen.insert(
+                path.to_owned(),
+                (meta.is_dir(), meta.len(), meta.modified()?),
+            );
+            if meta.is_dir() {
+                for entry in std::fs::read_dir(path)? {
+                    list(&entry?.path(), seen)?;
                 }
             }
+            Ok(())
         }
-        for file in ["pdfs.db", "pdfs.db-wal"] {
-            std::fs::copy(from.join(file), to.join(file)).unwrap();
-        }
-        copy(&from.join("cache"), &to.join("cache"));
+        let state = || -> io::Result<Seen> {
+            let mut seen = Seen::new();
+            for part in ["pdfs.db", "pdfs.db-wal", "cache"] {
+                list(&from.join(part), &mut seen)?;
+            }
+            Ok(seen)
+        };
+        let copy = || -> io::Result<bool> {
+            let before = state()?;
+            let _ = std::fs::remove_dir_all(to);
+            std::fs::create_dir_all(to)?;
+            // Sorted, so a folder comes before what is in it.
+            for (path, (is_dir, ..)) in &before {
+                let copy = to.join(path.strip_prefix(from).unwrap());
+                match is_dir {
+                    true => std::fs::create_dir(copy)?,
+                    false => drop(std::fs::copy(path, copy)?),
+                }
+            }
+            Ok(state()? == before)
+        };
+        let mut last = None;
+        let still = wait_until(Duration::from_secs(20), || {
+            last = Some(copy());
+            matches!(last, Some(Ok(true)))
+        });
+        assert!(still, "the state never held still: {last:?}");
     }
 
     /// A daemon was killed after two files had landed, and after it had staged
@@ -6296,6 +6339,53 @@ mod tests {
             drive.tree()
         );
         assert_eq!(drive.tree().len(), 1, "{:?}", drive.tree());
+
+        assert!(matches!(daemon.stop(), Ok(MountOutcome::Shutdown)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file was deleted and made again, the answer to the new one's create
+    /// was lost, and the daemon was started again. The retry found the name
+    /// taken and the deleted file still listed under it, took that one for
+    /// someone else's, and landed as a conflict copy (B423).
+    #[test]
+    #[ignore = "mounts FUSE: run with `cargo test -p pdfs-fuse sim:: -- --ignored`"]
+    fn a_create_retried_while_the_file_before_it_is_still_listed_is_not_a_conflict() {
+        let drive = FakeDrive::new();
+        let dir = scratch("lost-create-reply-old-listed");
+        let daemon = Daemon::start(&dir, drive.client(1, Faults::lan())).unwrap();
+        let path = daemon.mountpoint.join("f.txt");
+        let drained = |daemon: &Daemon| daemon.pending().is_ok_and(|items| items.is_empty());
+
+        daemon.write_new(&path, b"first").unwrap();
+        assert!(wait_until(Duration::from_secs(30), || {
+            drained(&daemon) && drive.tree().contains_key("f.txt")
+        }));
+        daemon.client.set_faults(Faults {
+            listing_lag: Duration::from_secs(12),
+            ..Faults::lan()
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert!(wait_until(Duration::from_secs(30), || {
+            drained(&daemon) && drive.tree().is_empty()
+        }));
+        daemon.client.lose_reply_to_next_create();
+        daemon.write_new(&path, b"second").unwrap();
+        assert!(wait_until(Duration::from_secs(30), || {
+            drive.tree().contains_key("f.txt")
+        }));
+        daemon.client.set_online(false);
+        let daemon = daemon.restart().unwrap();
+        daemon.client.set_online(true);
+        assert!(
+            wait_until(Duration::from_secs(60), || drained(&daemon)),
+            "{:?}",
+            daemon.pending()
+        );
+        assert_eq!(
+            crate::sim::run::contents(drive.tree()),
+            [("f.txt".to_string(), Some(b"second".to_vec()))].into(),
+        );
 
         assert!(matches!(daemon.stop(), Ok(MountOutcome::Shutdown)));
         let _ = std::fs::remove_dir_all(&dir);

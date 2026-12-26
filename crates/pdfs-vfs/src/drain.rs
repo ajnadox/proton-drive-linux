@@ -470,6 +470,12 @@ pub fn is_already_exists(e: &(dyn std::error::Error + 'static)) -> bool {
     api_code(e) == Some(ResponseCode::AlreadyExists)
 }
 
+/// The node that has the name a create in `parent` asked for, as Drive names it
+/// in its refusal.
+pub fn name_holder(e: &(dyn std::error::Error + 'static), parent: &NodeUid) -> Option<NodeUid> {
+    proton_drive_rs::existing_node(e.downcast_ref::<ProtonError>()?, &parent.volume_id)
+}
+
 /// Whether Drive refused a call for want of access to the node or a folder.
 pub fn is_access_refused(e: &(dyn std::error::Error + 'static)) -> bool {
     matches!(

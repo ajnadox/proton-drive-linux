@@ -94,7 +94,7 @@ Keyring or KeePassXC to hold the session. See
 
 ## Which architectures and languages are supported?
 
-Release packages are for x86_64. Other architectures can [build from source](INSTALL.md#build-from-source).
+Release packages are for x86_64 and ARM64 (aarch64). Other architectures can [build from source](INSTALL.md#build-from-source).
 
 The app, tray and launcher are available in English, German, Spanish, French, Italian, Dutch,
 Polish and Brazilian Portuguese. [Translating](TRANSLATING.md) explains how to add a language.
