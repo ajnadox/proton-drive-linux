@@ -5761,23 +5761,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Copy to `to` what a daemon in `from` leaves if it is killed now.
+    /// Copy to `to` what a daemon in `from` leaves if it is killed now. The
+    /// daemon still runs and may write meanwhile, and a copy of two moments is
+    /// what no kill leaves, so one that saw a change is made again.
     fn copy_state(from: &Path, to: &Path) {
-        fn copy(from: &Path, to: &Path) {
-            std::fs::create_dir_all(to).unwrap();
-            for entry in std::fs::read_dir(from).unwrap() {
-                let entry = entry.unwrap();
-                let to = to.join(entry.file_name());
-                match entry.file_type().unwrap().is_dir() {
-                    true => copy(&entry.path(), &to),
-                    false => drop(std::fs::copy(entry.path(), to).unwrap()),
+        type Seen = std::collections::BTreeMap<PathBuf, (bool, u64, std::time::SystemTime)>;
+        fn list(path: &Path, seen: &mut Seen) -> io::Result<()> {
+            let meta = std::fs::metadata(path)?;
+            seen.insert(
+                path.to_owned(),
+                (meta.is_dir(), meta.len(), meta.modified()?),
+            );
+            if meta.is_dir() {
+                for entry in std::fs::read_dir(path)? {
+                    list(&entry?.path(), seen)?;
                 }
             }
+            Ok(())
         }
-        for file in ["pdfs.db", "pdfs.db-wal"] {
-            std::fs::copy(from.join(file), to.join(file)).unwrap();
-        }
-        copy(&from.join("cache"), &to.join("cache"));
+        let state = || -> io::Result<Seen> {
+            let mut seen = Seen::new();
+            for part in ["pdfs.db", "pdfs.db-wal", "cache"] {
+                list(&from.join(part), &mut seen)?;
+            }
+            Ok(seen)
+        };
+        let copy = || -> io::Result<bool> {
+            let before = state()?;
+            let _ = std::fs::remove_dir_all(to);
+            std::fs::create_dir_all(to)?;
+            // Sorted, so a folder comes before what is in it.
+            for (path, (is_dir, ..)) in &before {
+                let copy = to.join(path.strip_prefix(from).unwrap());
+                match is_dir {
+                    true => std::fs::create_dir(copy)?,
+                    false => drop(std::fs::copy(path, copy)?),
+                }
+            }
+            Ok(state()? == before)
+        };
+        let mut last = None;
+        let still = wait_until(Duration::from_secs(20), || {
+            last = Some(copy());
+            matches!(last, Some(Ok(true)))
+        });
+        assert!(still, "the state never held still: {last:?}");
     }
 
     /// A daemon was killed after two files had landed, and after it had staged
