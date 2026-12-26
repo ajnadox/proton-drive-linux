@@ -70,7 +70,6 @@ original wording.
 |---|---|---|
 | [B307](#b307--a-write-in-the-echoes-simulation-can-wait-20-s-for-a-drive-call-that-never-answers) | A write in the echoes simulation can wait 20 s for a Drive call that never answers | Cause not found; seen once in CI |
 | [B91](#b91--the-daemon-hung-overnight-and-nothing-could-say-what-it-was-waiting-on) | The daemon hung overnight, and nothing could say what it was waiting on | The cause is not diagnosed; the daemon now reports where it is stuck and is restarted |
-| [B65](#b65--release-artifacts-lack-supply-chain-verification-med-11) | Release artifacts lack supply-chain verification (MED-11) | No SBOM, provenance or checksums |
 
 ### Partly fixed
 
@@ -90,6 +89,13 @@ a live account since.
 
 | Entry | Title |
 |---|---|
+| [B414](#b414--a-slow-start-of-ffmpeg-turns-video-thumbnails-off) | A slow start of ffmpeg turns video thumbnails off |
+| [B413](#b413--a-thumbnail-just-made-is-made-again) | A thumbnail just made is made again |
+| [B417](#b417--what-is-written-while-a-conflict-copy-is-made-is-lost) | What is written while a conflict copy is made is lost |
+| [B416](#b416--a-synced-folder-deleted-here-comes-back-from-the-trash-empty) | A synced folder deleted here comes back from the trash empty |
+| [B415](#b415--a-file-saved-while-a-folder-goes-online-only-is-deleted) | A file saved while a folder goes online-only is deleted |
+| [B419](#b419--a-file-renamed-and-deleted-as-it-lands-makes-the-next-one-a-conflict-copy) | A file renamed and deleted as it lands makes the next one a conflict copy |
+| [B418](#b418--two-new-files-become-one-on-drive-after-a-lost-answer) | Two new files become one on Drive after a lost answer |
 | [B384](#b384--a-crash-between-two-steps-of-a-save-loses-a-synced-write) | A crash between two steps of a save loses a synced write |
 | [B385](#b385--a-crash-during-an-upload-makes-the-next-save-a-conflict-copy) | A crash during an upload makes the next save a conflict copy |
 | [B386](#b386--a-crash-during-a-rename-over-a-file-loses-that-file) | A crash during a rename over a file loses that file |
@@ -115,6 +121,8 @@ a live account since.
 | [B407](#b407--a-new-file-deleted-just-before-a-kill-comes-back-empty) | A new file deleted just before a kill comes back empty |
 | [B408](#b408--a-file-drive-made-moments-ago-is-taken-for-deleted-after-a-restart) | A file Drive made moments ago is taken for deleted after a restart |
 | [B409](#b409--a-file-moved-during-an-upload-shows-in-two-folders) | A file moved during an upload shows in two folders |
+| [B421](#b421--a-new-file-waiting-for-a-deleted-ones-name-kept-that-one-on-drive) | A new file waiting for a deleted one's name kept that one on Drive |
+| [B420](#b420--a-kill-as-a-file-is-deleted-while-it-lands-brings-its-first-content-back) | A kill as a file is deleted while it lands brings its first content back |
 | [B410](#b410--files-that-took-each-others-names-after-lost-answers-leave-conflict-copies) | Files that took each other's names after lost answers leave conflict copies |
 | [B411](#b411--a-file-renamed-just-before-a-kill-keeps-its-old-name-in-the-mount) | A file renamed just before a kill keeps its old name in the mount |
 | [B412](#b412--a-folder-moved-offline-into-a-new-one-of-its-name-forks-it) | A folder moved offline into a new one of its name forks it |
@@ -210,6 +218,7 @@ a live account since.
 | [B71](#b71--conflict-sweep-is-not-production-ready-auto-trash-loop-crit-13) | Conflict sweep is not production-ready (auto-trash loop, CRIT-13) |
 | [B67](#b67--fresh-state-restore-can-silently-select-a-new-device-high-22) | Fresh-state restore can silently select a new device (HIGH-22) |
 | [B66](#b66--local-only-pending-data-is-not-protected-at-shutdown-high-21) | Local-only pending data is not protected at shutdown (HIGH-21) |
+| [B65](#b65--release-artifacts-lack-supply-chain-verification-med-11) | Release artifacts lack supply-chain verification (MED-11) |
 | [B291](#b291--on-fedora-45s-oo7-every-saved-sign-in-is-lost-at-the-next-reboot) | On Fedora 45's oo7, every saved sign-in is lost at the next reboot |
 | [B289](#b289--the-takeout-import-mixes-in-other-services-and-drops-location-and-live-photos) | The Takeout import mixes in other services and drops location and live photos |
 | [B288](#b288--an-interrupted-takeout-import-reads-as-finished-and-one-error-ends-it) | An interrupted Takeout import reads as finished, and one error ends it |
@@ -514,6 +523,199 @@ a live account since.
 ## Entries
 
 Newest first.
+
+### B414 — A slow start of ffmpeg turns video thumbnails off
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, reading the thumbnail code
+**Where:** `ffmpeg_available` in `crates/pdfs-fuse/src/photos.rs`
+
+**Repro:** Have the first `ffmpeg -version` take more than five seconds, as on a computer busy with signing in. No video
+gets a thumbnail until the daemon is restarted, and the log says that ffmpeg is not installed.
+
+**Cause.** The daemon asks once and keeps the answer, and no answer in time counted as no ffmpeg.
+
+**Fix.** Only a clear answer is kept. Without one the next video asks again.
+
+**Test:** `photos::thumb_tests::a_slow_ffmpeg_is_not_taken_for_a_missing_one`.
+
+---
+
+### B413 — A thumbnail just made is made again
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, simulation `a_video_thumbnail_downloads_a_small_part_of_the_video` on a busy computer: it
+downloaded 49 and 67 MiB where 33 are enough
+**Where:** `spawn_generate_thumbs` in `crates/pdfs-fuse/src/photos/thumbs.rs`
+
+**Repro:** Open a folder of videos in the app on a busy computer. Now and then 16 MiB of a video are downloaded
+twice for one thumbnail.
+
+**Cause.** The app asks for the thumbnails of a folder until all are there. Each request looked in the cache first and
+marked the missing files as being worked on after that. A thumbnail stored, and its mark removed, between the two
+steps read as missing with nobody working on it.
+
+**Fix.** The file is marked first, and the cache looked at again after that. Whoever makes a thumbnail stores it before
+the mark goes, so one of the two is always seen.
+
+**Test:** `photos::thumbs::tests::a_thumbnail_made_since_the_caller_looked_is_not_made_again`.
+
+---
+
+### B417 — What is written while a conflict copy is made is lost
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, reading the mirror engine
+**Where:** `preserve_conflict_copy` in `crates/pdfs-sync/src/mirror/local.rs`
+
+**Repro:** Edit a synced file here and on another computer, and keep it open here in a program that goes on
+writing while the conflict copy is made. What it writes from then on is in neither file.
+
+**Cause.** The conflict copy was a copy: the file was read into a new one and then removed. A write after the
+read, or through a handle still open, went to the removed file.
+
+**Fix.** The file itself is moved to the conflict name, so an open handle follows it. The name is taken first
+with an empty placeholder, so an earlier conflict copy is never replaced.
+
+**Test:** `mirror::tests::a_write_after_the_conflict_copy_is_made_lands_in_it`.
+
+---
+
+### B416 — A synced folder deleted here comes back from the trash empty
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, reading the mirror engine
+**Where:** `Syncer::trash_remote_dirs` in `crates/pdfs-sync/src/mirror/reconcile.rs`, now `mirror/trash.rs`
+
+**Repro:** Delete a folder with files in it from a synced folder. Drive's trash then holds each file on its
+own and the folder, empty. Restoring the folder brings nothing back.
+
+**Cause.** Every deleted path was trashed by itself, one request each, files first and folders last. A large
+folder was as many requests as it had files. And what had been moved away and back while the pass looked at
+Drive was trashed as well, and uploaded again as new.
+
+**Fix.** A folder that is gone with all that is in it is trashed as one item, and what goes to the trash is sent
+up to 100 at a time. The checks of B389 are made before that, for up to 100 files in one request. A folder that
+holds something that stays on Drive stays too, and only what was deleted in it goes. Right before the request the
+engine looks at the disk again and leaves alone what is back.
+
+**Test:** `sim::daemon::tests::a_mirror_folder_deleted_here_is_one_item_in_the_trash`,
+`a_mirror_folder_back_before_its_trash_stays_on_drive`, and the unit tests in `mirror/trash.rs`.
+
+---
+
+### B415 — A file saved while a folder goes online-only is deleted
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-25, reading the switch
+**Where:** `crates/pdfs-fuse/src/devices.rs`, `Core::apply_sync_folder_mode`; `evict_mirror_tree` in
+`crates/pdfs-sync/src/mirror/local.rs`
+
+**Repro:** Switch a synced folder to **Online only** on a slow link, and save a new file in it while the
+switch waits on Drive. The file is gone, and was never on Drive.
+
+**Cause.** The switch checked that all of the folder was on Drive (B198), then asked Drive for the folder,
+and then deleted everything in it, whatever was there by then.
+
+**Fix.** Drive is asked first. The local copy is then deleted path by path: only what the last sync recorded,
+and a file only if it is still as it was synced, which is looked at right before it is deleted. If anything
+stays, the switch stops there and says what, instead of mounting over it. Switching back to **Mirror**
+uploads it.
+
+**Test:** `sim::daemon::tests::a_file_saved_during_the_switch_to_on_demand_is_kept`,
+`mirror::tests::an_eviction_deletes_only_what_is_on_drive` and
+`an_eviction_empties_a_folder_that_is_all_on_drive`.
+
+---
+
+### B421 — A new file waiting for a deleted one's name kept that one on Drive
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, CI, `a_daemon_killed_as_drive_makes_a_change_loses_nothing` seed 10
+**Where:** `Drain::drain_local_node` in `crates/pdfs-vfs/src/drain/create.rs`, `Drain::withdrawn_twin_in` in
+`crates/pdfs-vfs/src/drain/trash.rs`, `Db::wake_ops_waiting_for` in `crates/pdfs-store/src/db/ops.rs`
+
+**Repro:** Save a new file `d` and lose Drive's answer. Rename it to `e.md`, save another `d`, and delete `e.md`. The
+deleted file stayed on Drive as `d`, and the new one landed as `d (sync-conflict …)`.
+
+**Cause.** The new `d` rightly waits for the trash of the first one. Two things went wrong meanwhile:
+
+- An upload that waits for a name is woken when nothing holds the name any more. That check looked at the trash's own
+  name, `e.md`, and not at the one the file was sent under. The upload was due again at once, and was tried about a
+  thousand times a second: 1,716 times in the CI run.
+- Each try counted as on the wire before it found that it had to wait. The trash leaves a file alone that another upload
+  on the wire may be making (B331), so it took its own file for the new one's, and the create for one that never landed.
+
+**Fix.** The wake-up looks at every name the trash holds. An upload counts as on the wire only once it does not have to
+wait. A trash that meets another upload of the name waits for its answer, where it used to be done.
+
+**Test:** `sim::daemon::tests::a_new_file_waits_for_the_deleted_one_an_unanswered_create_left_under_its_name`,
+`db::tests::a_create_is_not_woken_for_a_name_a_withdrawn_one_was_sent_under`.
+
+---
+
+### B420 — A kill as a file is deleted while it lands brings its first content back
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, by repeating `a_daemon_killed_as_drive_makes_a_change_loses_nothing` seed 10: 1 of 80 runs failed
+**Where:** `Db::delete_ops_for_uid` in `crates/pdfs-store/src/db/ops.rs`, `Namespace::trash_child` in
+`crates/pdfs-vfs/src/namespace.rs`
+
+**Repro:** Save a new file, change it, and delete it at the moment its first upload is confirmed. Kill the daemon right
+then. After the next start the file is there with the content of its first save, and nothing is queued.
+
+**Cause.** For a file not on Drive yet, a delete drops what is queued for it. When the upload had just been confirmed,
+Drive had the file after all, and the delete queued a trash in a second step. A kill between the two lost the queued saves
+and the delete. The first step also dropped a queued rename, so the trash no longer knew the name the file has on Drive
+(B318).
+
+**Fix.** Nothing is dropped for a file that has landed. Its trash is queued and everything else dropped in one transaction,
+as for any other file on Drive.
+
+**Test:** `db::tests::a_delete_of_a_create_that_landed_drops_its_ops_with_its_trash`.
+
+---
+
+### B419 — A file renamed and deleted as it lands makes the next one a conflict copy
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, 2 of 160 runs of
+`sim::daemon::tests::a_file_made_under_the_name_a_deleted_file_still_has_on_drive_is_not_a_conflict`
+**Where:** `Db::delete_ops_for_uid` in `crates/pdfs-store/src/db/ops.rs`
+
+**Repro:** Create `a.txt`, rename it to `b.txt` and delete it just as its upload is answered. Make a new `a.txt` before the
+delete is sent. It is on Drive as `a (sync-conflict …).txt`.
+
+**Cause.** The delete still had the uid the file was made under here, and dropped every op of the file before it queued
+the trash. The rename not yet sent was one of them, and only that knew that the file is `a.txt` on Drive. The trash held
+`b.txt`, so the new file did not wait for it.
+
+**Fix.** The ops of a file whose create has landed are left to the trash, which takes its names from them.
+
+**Test:** `sim::daemon::tests::a_file_renamed_and_deleted_as_it_lands_holds_its_name_on_drive`,
+`db::tests::a_delete_by_the_stand_in_leaves_what_is_queued_for_the_landed_node`.
+
+---
+
+### B418 — Two new files become one on Drive after a lost answer
+
+**Status:** Fixed (unverified)
+**Found:** 2026-12-26, kill runs with a single kill, seed 37
+**Where:** `Drain::adoptable_twin` in `crates/pdfs-vfs/src/drain/create.rs`
+
+**Repro:** Create an empty `b.txt` and lose Drive's answer. Move it into a new folder as `z/d`, and make a new `b.txt`. In
+some runs only `z/d` is on Drive, with the bytes of the new `b.txt`. The mount shows both files.
+
+**Cause.** Both creates looked for the file an unanswered attempt had made, and found the same one. Each checked that the
+other was not on the wire, and that the tree did not know the file as another's. The tree knows that only once the first
+one is done, so in between both took it.
+
+**Fix.** An op that takes over a file on Drive claims it until the attempt ends, and only one can. The trash of a deleted
+file that looks for what its create made does the same.
+
+**Test:** `sim::daemon::tests::two_new_files_do_not_take_over_the_same_node`.
+
+---
 
 ### B412 — A folder moved offline into a new one of its name forks it
 
@@ -11066,7 +11268,7 @@ upload is still owed.
 
 ### B65 — Release artifacts lack supply-chain verification (MED-11)
 
-**Status:** Open — 1.0 release/security blocker
+**Status:** Fixed (unverified). No release has gone through it yet
 **Found:** 2026-07-22, 1.0 supply-chain audit
 **Where:** CI and release workflows
 
@@ -11076,6 +11278,17 @@ provenance, SBOMs, and verifiable checksums for exact distributed artifacts.
 **Required fix/test:** Add locked audit/license gates, SBOM and provenance,
 checksums and signatures, documented verification, and an independent clean-job
 verification/install test.
+
+**Fix:** The release workflow checks `deny.toml` before it publishes. It adds a CycloneDX SBOM of
+`Cargo.lock` and `SHA256SUMS` to the release and attests every file with GitHub's build provenance,
+which needs no key of our own. A job of its own then downloads the published release, verifies each
+file and installs the `.deb` in a clean Ubuntu, before the AUR and COPR packages are built.
+Third-party actions are pinned to a commit. The steps are shared by the apps and live in
+[proton-rs](https://github.com/narrrl/proton-rs/tree/main/.github/actions).
+[INSTALL.md](INSTALL.md#check-a-download) says how to check a download.
+
+**Test:** `release-actions.yml` in proton-rs attests and verifies a small file. The `.deb` of 4.5.0
+passes the install step.
 
 ---
 

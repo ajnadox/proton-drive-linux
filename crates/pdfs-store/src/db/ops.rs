@@ -8,7 +8,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::Db;
-use super::nodes::{adopt_placeholder_row_tx, node_lid, row_key, upsert_node_tx};
+use super::nodes::{adopt_placeholder_row_tx, drop_node_row_tx, node_lid, row_key, upsert_node_tx};
 use pdfs_core::Result;
 use proton_drive_rs::Node;
 
@@ -196,6 +196,12 @@ pub(super) fn wake_ops_waiting_for_tx(tx: &rusqlite::Transaction<'_>, name: &str
              WHERE name = ?2 AND kind IN (?3, ?4, ?1) AND attempts > 0
                AND next_attempt_at < ?5
                AND NOT EXISTS (SELECT 1 FROM pending_op WHERE kind = ?6 AND name = ?2)
+               AND NOT EXISTS (
+                   SELECT 1 FROM pending_op AS trash
+                   WHERE trash.kind = ?6 AND json_valid(trash.sent_to)
+                     AND EXISTS(
+                       SELECT 1 FROM json_each(trash.sent_to) AS sent
+                       WHERE json_extract(sent.value, '$[1]') = ?2))
                AND NOT EXISTS (SELECT 1 FROM pending_op WHERE {MOVES_FROM})
                AND NOT EXISTS (
                    SELECT 1 FROM pending_op AS other
@@ -915,6 +921,12 @@ impl Db {
     /// what held it let go. Nothing changes while another queued trash or
     /// rename still holds it, or another queued create was sent with it
     /// ([`Db::has_create_sent_as`]), or for a parked op.
+    ///
+    /// A trash holds every name its node may have on Drive, as in
+    /// [`Db::has_pending_trash_named`]. Looked at for its own name only, it
+    /// left a create of a name it was sent under due at once, and that one was
+    /// tried a thousand times a second until the trash landed
+    /// (`docs/BUGS.md` B421).
     pub fn wake_ops_waiting_for(&self, name: &str) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -1071,6 +1083,59 @@ impl Db {
         fill_op_lids(&tx, id)?;
         tx.commit()?;
         Ok((id, blobs))
+    }
+
+    /// Drop the queued trashes of what is directly in the folder `uid`, whose
+    /// own trash is queued: Drive takes what is in a folder along with it.
+    /// Returns the nodes they were for.
+    ///
+    /// `rm -r` deletes what is in a folder first, so a folder is trashed once
+    /// everything in it has been, and each level is dropped by the next. What
+    /// is on Drive somewhere else, or may be, keeps its trash:
+    ///
+    /// - a trash that names a folder, or where a rename was sent, is of a node
+    ///   a rename not yet sent moved here,
+    /// - a stand-in's looks for the node an unanswered create made,
+    /// - one a worker holds is on the wire.
+    ///
+    /// Nothing is dropped while a move out of the folder is queued: the trash
+    /// waits for it, and finds it through the folders in between.
+    pub fn fold_trashes_into(&self, uid: &str) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let moves_out: bool = tx.query_row(
+            &format!("SELECT {MOVES_OUT_OF_FOLDER} FROM (SELECT ?1 AS uid) AS source"),
+            params![uid],
+            |r| r.get(0),
+        )?;
+        if moves_out {
+            return Ok(Vec::new());
+        }
+        let folded: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT op.id, n.uid, op.name
+                 FROM nodes folder
+                 JOIN nodes n ON n.parent_lid = folder.lid
+                 JOIN pending_op op ON op.lid = n.lid
+                 WHERE folder.uid = ?1 AND op.kind = ?2 AND op.claimed_at = 0
+                   AND op.parent_uid IS NULL AND op.sent_to IS NULL
+                   AND n.uid NOT LIKE '{LOCAL_VOLUME}~%'"
+            ))?;
+            let rows = stmt.query_map(params![uid, OP_TRASH], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (id, uid, _) in &folded {
+            drop_node_row_tx(&tx, uid)?;
+            tx.execute("DELETE FROM pending_op WHERE id = ?1", params![id])?;
+        }
+        // Each held its name for ops elsewhere too ([`Db::wake_ops_waiting_for`]).
+        for name in folded.iter().filter_map(|(_, _, name)| name.as_deref()) {
+            wake_ops_waiting_for_tx(&tx, name)?;
+        }
+        tx.commit()?;
+        Ok(folded.into_iter().map(|(_, uid, _)| uid).collect())
     }
 
     /// Point a queued create at the bytes that were just written to it, returning
@@ -1282,7 +1347,7 @@ impl Db {
              WHERE id = ?1 AND kind = ?5",
             params![id, real, parent, name, OP_TRASH],
         )?;
-        super::nodes::drop_node_row_tx(&tx, local)?;
+        drop_node_row_tx(&tx, local)?;
         fill_op_lids(&tx, id)?;
         tx.commit()?;
         Ok(())
@@ -1583,9 +1648,30 @@ impl Db {
     /// Only `create`/`mkdir` ops carry a `parent_uid`, so for a file this
     /// recursion finds nothing and costs one query. Revisions of files the
     /// node tree places beneath `uid` go too; see [`drop_doomed_ops`].
+    ///
+    /// Nothing is dropped for a stand-in whose create has landed. Drive has
+    /// the node, so what deletes it is a trash, and that one drops the ops in
+    /// its own transaction ([`Db::replace_ops_with_trash`]). Dropped here
+    /// first, the user's edits were gone and nothing deleted the node when the
+    /// daemon was killed in between (`docs/BUGS.md` B420). A rename not yet
+    /// sent also took along the name the node still has on Drive, which the
+    /// trash holds until it lands (B419).
     pub fn delete_ops_for_uid(&self, uid: &str) -> Result<Vec<String>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        if let Some(lid) = local_lid(uid) {
+            let landed: bool = tx.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM nodes
+                                    WHERE lid = ?1 AND uid NOT LIKE '{LOCAL_VOLUME}~%')"
+                ),
+                params![lid],
+                |r| r.get(0),
+            )?;
+            if landed {
+                return Ok(Vec::new());
+            }
+        }
         let blobs = drop_doomed_ops(&tx, uid)?;
         // The row of a node that was only here goes with its create. It went a
         // moment later, and a kill in between left a file in its folder that

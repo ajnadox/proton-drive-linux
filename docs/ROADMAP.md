@@ -34,9 +34,9 @@ but the queue sends one node per call. It was left out of 3.0.0 on purpose:
 - One call answering for many ops has to be split back into results per op. Races in exactly that
   step were the largest class of bugs found for 3.0.0 (B15x to B17x in [BUGS.md](BUGS.md)).
 
-Before building it, measure `rm -r` of a folder with 1,000 files on Wi-Fi. If that is slow, the
-cheaper fix is to drop the queued trashes of a trashed folder's contents: trashing the folder takes
-them along.
+`rm -r` of a folder with 1,000 files no longer needs it. Its queue took 40 s to empty on the Wi-Fi
+profile. The trash of a folder now drops the queued trashes of what is in it, since trashing the
+folder takes them along, and it takes 3 s (`removing_a_folder_of_a_thousand_files`).
 
 ## Data safety and recovery
 
@@ -100,4 +100,4 @@ been driven against a live account. The larger runs still owed:
 | Tag, workspace and PKGBUILD version agree | Enforced by the release workflow |
 | Clean-install test of the `.deb` and `.rpm` in a VM | Pending (B62) |
 | The version sent to Proton, the tag and the packages agree | Enforced by a test and the release workflow (B63) |
-| SBOM, provenance and checksums for release artifacts | Open (B65). The RPM is GPG-signed |
+| SBOM, provenance and checksums for release artifacts | Made and checked by the release workflow, from the first release after 4.5.0 (B65). The RPM is GPG-signed |
