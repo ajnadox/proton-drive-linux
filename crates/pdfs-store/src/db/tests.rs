@@ -1,5 +1,6 @@
 use super::activity::ACTIVITY_KEEP;
 use super::migrations::SCHEMA_VERSION;
+use super::ops::{OWN_SEALED_TTL_MS, SENT_UPLOADS_KEPT};
 use super::*;
 use pdfs_core::control::{ActivityEntry, ActivityKind};
 use pdfs_core::localindex::LocalEntry;
@@ -77,6 +78,41 @@ fn a_write_waits_for_a_competing_writer() {
 
     holder.join().unwrap();
     assert_eq!(db.state_i64("busy_probe").unwrap(), Some(7));
+
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A transaction that reads before it writes waits for the lock as well. Begun
+/// as a reader, it was refused at once when it came to write: SQLite does not
+/// wait there. A new file's row was lost that way, and what was written to the
+/// file was refused (B368).
+#[test]
+fn a_transaction_that_reads_first_waits_for_a_competing_writer() {
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!("pdfs-db-upgrade-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = Db::open(&path).unwrap();
+
+    let (held, holding) = std::sync::mpsc::channel();
+    let holder = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let other = rusqlite::Connection::open(&path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        })
+    };
+    holding.recv().unwrap();
+
+    let node = file("file", "root", "new.txt", 3);
+    db.upsert_nodes(std::slice::from_ref(&node)).unwrap();
+
+    holder.join().unwrap();
+    assert!(db.node_by_uid(&node.uid.to_string()).unwrap().is_some());
 
     drop(db);
     let _ = std::fs::remove_file(&path);
@@ -305,10 +341,20 @@ fn located(uid: &str, capture_time: i64, name: &str, at: (f64, f64)) -> Timeline
 const BERLIN: (f64, f64) = (52.52, 13.405);
 const PARIS: (f64, f64) = (48.857, 2.352);
 
-/// Places count shots, not files, lead with the most photographed town, and
-/// leave out photos with no location or taken far from any town.
+/// The town of each photo on the map.
+fn towns(db: &Db) -> Vec<Option<&'static str>> {
+    db.photo_map_points("[]")
+        .unwrap()
+        .into_iter()
+        .map(|point| point.place_id.and_then(pdfs_core::places::city))
+        .map(|city| city.map(|city| city.name))
+        .collect()
+}
+
+/// The map counts shots, not files, and knows the town of each; a photo taken
+/// far from any town is on it all the same, and a hidden one is not.
 #[test]
-fn places_group_photos_by_the_nearest_town() {
+fn the_map_names_the_nearest_town() {
     let db = Db::open_in_memory().unwrap();
     db.photos_replace(&[
         located("b2", 500, "IMG_5.JPG", BERLIN),
@@ -319,52 +365,17 @@ fn places_group_photos_by_the_nearest_town() {
         TimelineRow::new("nowhere", 100),
     ])
     .unwrap();
-
-    let places = db.photo_places().unwrap();
-    let summary: Vec<(&str, usize, &str)> = places
-        .iter()
-        .map(|place| {
-            let city = pdfs_core::places::city(place.id).expect("a known town");
-            (city.name, place.count, place.cover.uid.as_str())
-        })
-        .collect();
-    assert_eq!(summary, [("Berlin", 2, "b2"), ("Paris", 1, "p1")]);
-
-    let berlin: Vec<String> = db
-        .photos_at_place(places[0].id, 0, 10)
-        .unwrap()
-        .into_iter()
-        .map(|p| p.uid)
-        .collect();
-    assert_eq!(berlin, ["b2", "b1-jpeg"]);
-    let visible = db.photo_places_visible(r#"["b2","p1"]"#).unwrap();
-    assert_eq!(visible.len(), 1);
-    assert_eq!(visible[0].count, 1);
-    assert_eq!(visible[0].cover.uid, "b1-jpeg");
-}
-
-/// A town's photos come with where each was taken, one per RAW+JPEG shot.
-#[test]
-fn place_photos_carry_their_own_location() {
-    let db = Db::open_in_memory().unwrap();
-    let kreuzberg = (52.497, 13.411);
-    db.photos_replace(&[
-        located("b2", 500, "IMG_5.JPG", BERLIN),
-        located("b1-jpeg", 300, "IMG_3.JPG", kreuzberg),
-        located("b1-raw", 300, "IMG_3.CR2", kreuzberg),
-    ])
-    .unwrap();
-    let id = db.photo_places().unwrap()[0].id;
-    let located: Vec<(String, (f64, f64))> = db
-        .photo_locations_at_place(id)
-        .unwrap()
-        .into_iter()
-        .map(|(photo, at)| (photo.uid, at))
-        .collect();
     assert_eq!(
-        located,
-        [("b2".to_owned(), BERLIN), ("b1-jpeg".to_owned(), kreuzberg)]
+        towns(&db),
+        [Some("Berlin"), Some("Paris"), Some("Berlin"), None]
     );
+    let visible: Vec<String> = db
+        .photo_map_points(r#"["b2","p1"]"#)
+        .unwrap()
+        .into_iter()
+        .map(|point| point.uid)
+        .collect();
+    assert_eq!(visible, ["b1-jpeg", "sea"]);
 }
 
 /// A timeline photo names the town it was taken in, so the viewer can show it;
@@ -377,11 +388,12 @@ fn timeline_photos_name_their_town() {
         TimelineRow::new("n", 400),
     ])
     .unwrap();
-    let berlin = db.photo_places().unwrap()[0].id;
+    let berlin = db.photo_map_points("[]").unwrap()[0].place_id;
     let mut photos = db.photos_by_uid(&["b".into(), "n".into()]).unwrap();
     photos.sort_by(|a, b| a.uid.cmp(&b.uid));
     let towns: Vec<Option<u32>> = photos.iter().map(|photo| photo.place_id).collect();
-    assert_eq!(towns, [Some(berlin), None]);
+    assert!(berlin.is_some());
+    assert_eq!(towns, [berlin, None]);
 }
 
 /// A refresh that skips an already-resolved photo keeps where it was taken; one
@@ -392,14 +404,14 @@ fn a_skipped_refresh_keeps_a_photos_location() {
     db.photos_replace(&[located("a", 100, "IMG_1.JPG", BERLIN)])
         .unwrap();
     db.photos_replace(&[TimelineRow::new("a", 100)]).unwrap();
-    assert_eq!(db.photo_places().unwrap().len(), 1);
+    assert_eq!(towns(&db), [Some("Berlin")]);
 
     db.photos_replace(&[TimelineRow {
         resolved_at: Some(2),
         ..TimelineRow::new("a", 100)
     }])
     .unwrap();
-    assert!(db.photo_places().unwrap().is_empty());
+    assert!(towns(&db).is_empty());
 }
 
 /// A copy an album holds is the one kept; the files of one RAW+JPEG shot are
@@ -846,6 +858,123 @@ fn completing_trash_atomically_removes_the_op_and_retained_node() {
 
     assert!(db.node_by_uid(&uid.to_string()).unwrap().is_none());
     assert!(db.pending_ops().unwrap().is_empty());
+}
+
+/// A new file is in its folder as soon as its create is queued: a kill
+/// between the two left a queued file the next start did not know (B399).
+#[test]
+fn a_queued_create_is_known_with_its_op() {
+    let db = Db::open_in_memory().unwrap();
+    let root = folder("root", None, "My files");
+    db.upsert_node(&root).unwrap();
+    let lid = db
+        .add_local_row(&root.uid.to_string(), "new.txt", false, 1)
+        .unwrap();
+    assert!(db.known_children(&root.uid).unwrap().is_empty());
+    let stand_in = local_uid(lid);
+    let mut node = file("new", "root", "new.txt", 0);
+    node.uid = NodeUid::new(
+        VolumeId::from(LOCAL_VOLUME),
+        LinkId::from(lid.to_string().as_str()),
+    );
+    let op = PendingOp {
+        id: 0,
+        kind: OP_CREATE.into(),
+        uid: stand_in.clone(),
+        parent_uid: Some(root.uid.to_string()),
+        name: Some("new.txt".into()),
+        blob_path: None,
+        meta_json: None,
+        created_at: 1,
+        attempts: 0,
+        last_error: None,
+        next_attempt_at: 0,
+    };
+    db.enqueue_new_node(&op, &node).unwrap();
+
+    let known = db.known_children(&root.uid).unwrap();
+    assert_eq!(known.len(), 1);
+    assert_eq!(known[0].uid.to_string(), stand_in);
+    assert_eq!(db.pending_ops().unwrap().len(), 1);
+
+    // Deleted before it was sent, it goes with its op (B407).
+    db.delete_ops_for_uid(&stand_in).unwrap();
+    assert!(db.known_children(&root.uid).unwrap().is_empty());
+    assert!(db.pending_ops().unwrap().is_empty());
+}
+
+/// A folder made here has nothing in it that Drive knows of. A daemon killed
+/// before it had noted that did not know the folder as listed (B401).
+#[test]
+fn a_folder_queued_for_creation_is_listed_and_empty() {
+    let db = Db::open_in_memory().unwrap();
+    let root = folder("root", None, "My files");
+    db.upsert_nodes(std::slice::from_ref(&root)).unwrap();
+    let lid = db
+        .add_local_row(&root.uid.to_string(), "new", true, 1)
+        .unwrap();
+    let mut node = folder("new", Some("root"), "new");
+    node.uid = NodeUid::new(
+        VolumeId::from(LOCAL_VOLUME),
+        LinkId::from(lid.to_string().as_str()),
+    );
+    let op = PendingOp {
+        id: 0,
+        kind: OP_MKDIR.into(),
+        uid: local_uid(lid),
+        parent_uid: Some(root.uid.to_string()),
+        name: Some("new".into()),
+        blob_path: None,
+        meta_json: None,
+        created_at: 1,
+        attempts: 0,
+        last_error: None,
+        next_attempt_at: 0,
+    };
+    db.enqueue_new_node(&op, &node).unwrap();
+    let children = db.children_if_listed(&node.uid).unwrap();
+    assert!(children.is_some_and(|children| children.is_empty()));
+}
+
+/// A rename and an edit queued for a file after its trash have nothing to
+/// change once it is in the trash. They were tried again for ever (B398).
+#[test]
+fn a_landed_trash_takes_what_was_queued_after_it() {
+    let db = Db::open_in_memory().unwrap();
+    let (gone, kept) = (uid("gone"), uid("kept"));
+    db.upsert_nodes(&[
+        folder("root", None, "My files"),
+        file("gone", "root", "gone.txt", 4),
+        file("kept", "root", "kept.txt", 4),
+    ])
+    .unwrap();
+    let queue = |kind: &str, uid: &NodeUid, blob: Option<&str>| {
+        let op = PendingOp {
+            id: 0,
+            kind: kind.into(),
+            uid: uid.to_string(),
+            parent_uid: (kind == OP_RENAME).then(|| self::uid("root").to_string()),
+            name: (kind != OP_REVISION).then(|| "new.txt".into()),
+            blob_path: blob.map(str::to_string),
+            meta_json: None,
+            created_at: 1,
+            attempts: 0,
+            last_error: None,
+            next_attempt_at: 0,
+        };
+        db.enqueue_op(&op).unwrap().0
+    };
+    let trash = queue(OP_TRASH, &gone, None);
+    queue(OP_RENAME, &gone, None);
+    queue(OP_REVISION, &gone, Some("/staging/late"));
+    let other = queue(OP_REVISION, &kept, Some("/staging/kept"));
+
+    assert_eq!(
+        db.complete_trash_op(trash, &gone).unwrap(),
+        ["/staging/late"]
+    );
+    let left: Vec<i64> = db.pending_ops().unwrap().iter().map(|op| op.id).collect();
+    assert_eq!(left, [other]);
 }
 
 #[test]
@@ -3051,7 +3180,7 @@ fn a_rename_behind_one_that_landed_starts_where_that_one_put_the_node() {
         .expect("the drain takes the rename");
     queue_rename(&db, &node, &root, "c.bin", &docs, "e.md");
     assert_eq!(db.pending_ops().unwrap().len(), 2);
-    assert!(!db.has_pending_move_from("e.md").unwrap());
+    assert!(!db.has_pending_move_from("e.md", 0).unwrap());
 
     db.finish_rename(sent.id, &root, "e.md").unwrap();
 
@@ -3060,7 +3189,7 @@ fn a_rename_behind_one_that_landed_starts_where_that_one_put_the_node() {
     let meta: RenameMeta = serde_json::from_str(ops[0].meta_json.as_deref().unwrap()).unwrap();
     assert_eq!(meta.original_parent_uid, root);
     assert_eq!(meta.original_name.as_deref(), Some("e.md"));
-    assert!(db.has_pending_move_from("e.md").unwrap());
+    assert!(db.has_pending_move_from("e.md", 0).unwrap());
 }
 
 /// A file renamed and then deleted before the rename went out is still under
@@ -3086,6 +3215,30 @@ fn a_trash_replacing_an_unsent_rename_holds_the_name_the_node_has_on_drive() {
     assert_eq!(ops[0].name.as_deref(), Some("a.txt"));
     assert_eq!(ops[0].parent_uid.as_deref(), Some(root.as_str()));
     assert!(db.has_pending_trash_named("a.txt", Some(&root)).unwrap());
+    assert!(!db.has_pending_trash_named("a.txt", Some(&docs)).unwrap());
+}
+
+/// The rename such a trash replaces may be on the wire and land first. The
+/// file then holds the name it was renamed to, so the trash holds that one
+/// too: a rename onto it landed under a conflict name instead (B358).
+#[test]
+fn a_trash_replacing_a_rename_on_the_wire_holds_the_name_it_goes_to() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_node(&folder("root", None, "")).unwrap();
+    db.upsert_node(&folder("docs", Some("root"), "docs"))
+        .unwrap();
+    db.upsert_node(&file("moved", "root", "a.txt", 1)).unwrap();
+    let root = uid("root").to_string();
+    let docs = uid("docs").to_string();
+    let node = uid("moved").to_string();
+    queue_rename(&db, &node, &root, "a.txt", &docs, "b.txt");
+
+    let (trash, _) = db.replace_ops_with_trash(&node, "b.txt", 2).unwrap();
+
+    assert!(db.has_pending_trash_named("b.txt", Some(&docs)).unwrap());
+    assert!(db.has_pending_trash_named("b.txt", None).unwrap());
+    assert!(!db.has_pending_trash_named("b.txt", Some(&root)).unwrap());
+    db.complete_trash_op(trash, &uid("moved")).unwrap();
     assert!(!db.has_pending_trash_named("b.txt", Some(&docs)).unwrap());
 }
 
@@ -3236,10 +3389,10 @@ fn a_queued_rename_away_from_a_name_holds_it_until_it_lands() {
     db.record_op_failure(waiting, "c.bin is still held", 9_000)
         .unwrap();
 
-    assert!(db.has_pending_move_from("c.bin").unwrap());
-    assert!(!db.has_pending_move_from("d").unwrap());
+    assert!(db.has_pending_move_from("c.bin", 0).unwrap());
+    assert!(!db.has_pending_move_from("d", 0).unwrap());
     assert!(
-        !db.has_pending_move_from("e.md").unwrap(),
+        !db.has_pending_move_from("e.md", 0).unwrap(),
         "a rename that keeps the name in its folder frees nothing"
     );
     db.wake_ops_waiting_for("c.bin").unwrap();
@@ -3256,6 +3409,76 @@ fn a_queued_rename_away_from_a_name_holds_it_until_it_lands() {
     db.delete_op(away).unwrap();
     db.wake_ops_waiting_for("c.bin").unwrap();
     assert_eq!(due(), 0);
+}
+
+/// The row was written after the op, and a kill in between left the old name in
+/// it for good (B411).
+#[test]
+fn a_queued_rename_moves_the_row_with_it() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_node(&folder("a", None, "A")).unwrap();
+    db.upsert_node(&folder("b", None, "B")).unwrap();
+    db.upsert_node(&folder("dir", Some("a"), "old")).unwrap();
+    db.upsert_node(&file("in-dir", "dir", "inner.txt", 1))
+        .unwrap();
+    let place = |uid: &str| {
+        let node = db.node_by_uid(uid).unwrap().unwrap();
+        (node.parent_uid.unwrap(), node.name)
+    };
+    let (dir, b) = (uid("dir").to_string(), uid("b").to_string());
+    db.enqueue_op(&PendingOp {
+        name: Some("new".to_string()),
+        ..op_on(OP_RENAME, &dir, Some(&b))
+    })
+    .unwrap();
+    assert_eq!(place(&dir), (uid("b"), "new".to_string()));
+
+    let a = uid("a").to_string();
+    let lid = db.add_local_row(&a, "made.txt", false, 1).unwrap();
+    let local = local_uid(lid);
+    let mut made = file("made", "a", "made.txt", 1);
+    made.uid = NodeUid::new(VolumeId::from("local"), LinkId::from(lid.to_string()));
+    db.enqueue_new_node(&op_on(OP_CREATE, &local, Some(&a)), &made)
+        .unwrap();
+    assert!(db.rewrite_op_target(&local, &b, "moved.txt").unwrap());
+    assert_eq!(place(&local), (uid("b"), "moved.txt".to_string()));
+}
+
+#[test]
+fn a_rename_holds_the_name_it_leaves_for_others_only() {
+    let db = Db::open_in_memory().unwrap();
+    let root = uid("root").to_string();
+    let rename = |node: &str, from: &str, to: &str| {
+        let meta = serde_json::to_string(&RenameMeta {
+            original_parent_uid: root.clone(),
+            original_name: Some(from.to_string()),
+        })
+        .unwrap();
+        db.enqueue_op(&PendingOp {
+            id: 0,
+            kind: OP_RENAME.to_string(),
+            uid: uid(node).to_string(),
+            parent_uid: Some(root.clone()),
+            name: Some(to.to_string()),
+            blob_path: None,
+            meta_json: Some(meta),
+            created_at: 1,
+            attempts: 0,
+            last_error: None,
+            next_attempt_at: 0,
+        })
+        .unwrap()
+        .0
+    };
+    let away = rename("away", "c.bin", "e.md");
+    db.record_op_failure(away, &format!("e.md {NAME_HELD_ERROR}"), 9_000)
+        .unwrap();
+    assert!(
+        db.has_pending_move_from("c.bin", away + 1).unwrap(),
+        "it frees the name, though it waits for one itself"
+    );
+    assert!(!db.has_pending_move_from("c.bin", away).unwrap());
+    assert!(!db.has_pending_move_from("e.md", away + 1).unwrap());
 }
 
 #[test]
@@ -3943,6 +4166,7 @@ fn landing<'a>(local: &'a str, real: &'a str, parent: &'a str, name: &'a str) ->
         real,
         sent: (parent, name),
         landed: (parent, name),
+        revision: None,
     }
 }
 
@@ -3998,6 +4222,26 @@ fn an_op_queued_under_a_stand_in_after_its_create_landed_goes_to_the_landed_node
     );
     let claimed = db.claim_next_due_op(1).unwrap().unwrap();
     assert_eq!(claimed.uid, real, "the drain sends the real uid");
+}
+
+/// Nothing but the queue knew whose the file was, so its revision is recorded
+/// as ours when the op goes, not after (B394).
+#[test]
+fn a_landed_create_leaves_its_revision_as_ours() {
+    let db = Db::open_in_memory().unwrap();
+    let (local, real, parent) = ("local~abc", uid("real").to_string(), uid("p").to_string());
+    let (id, _) = db
+        .enqueue_op(&op_on(OP_CREATE, local, Some(&parent)))
+        .unwrap();
+    db.claim_next_due_op(1).unwrap().unwrap();
+    let landing = CreateLanding {
+        revision: Some("rev-1"),
+        ..landing(local, &real, &parent, "new.txt")
+    };
+    db.finish_create(id, Some("/staging/create"), &landing, |_| None)
+        .unwrap();
+    let ours = db.own_sealed_rev(&real, super::ops::now_ms()).unwrap();
+    assert_eq!(ours.as_deref(), Some("rev-1"));
 }
 
 #[test]
@@ -4416,6 +4660,61 @@ fn a_restart_finds_a_node_under_its_landed_folder() {
     assert_eq!(child.node.parent_uid, Some(uid("dir")));
 }
 
+/// A file renamed here while its create was on the wire, and listed by Drive
+/// under the name it was sent with before the create's answer came: the
+/// landing row keeps the name it has here, which the queued rename gives it
+/// on Drive. It took the listed name, so the folder showed the file under
+/// both and a new file of the old name was written into it (B342).
+#[test]
+fn a_create_renamed_on_the_wire_and_listed_first_keeps_its_new_name() {
+    let db = Db::open_in_memory().unwrap();
+    db.upsert_node(&folder("parent", None, "My Files")).unwrap();
+    let parent = uid("parent").to_string();
+    let lid = db.add_local_row(&parent, "b.txt", false, 1).unwrap();
+    let local = local_uid(lid);
+    let real = uid("real").to_string();
+    let (id, _) = db
+        .enqueue_op(&op_on(OP_CREATE, &local, Some(&parent)))
+        .unwrap();
+    db.rewrite_op_target(&local, &parent, "b.txt").unwrap();
+    db.claim_next_due_op(1).unwrap().unwrap();
+    // Renamed here while the create is sent as b.txt.
+    assert!(db.rewrite_op_target(&local, &parent, "d").unwrap());
+    let mut renamed = file("unused", "parent", "d", 8);
+    renamed.uid = NodeUid::new(VolumeId::from("local"), LinkId::from(lid.to_string()));
+    db.upsert_node(&renamed).unwrap();
+    // Drive lists the new file, under the name it was sent with.
+    db.upsert_node(&file("real", "parent", "b.txt", 8)).unwrap();
+
+    db.finish_create(
+        id,
+        Some("/staging/create"),
+        &landing(&local, &real, &parent, "b.txt"),
+        |_| None,
+    )
+    .unwrap();
+
+    let ops = db.pending_ops().unwrap();
+    assert!(
+        ops.iter()
+            .any(|op| op.kind == OP_RENAME && op.uid == real && op.name.as_deref() == Some("d")),
+        "the rename to d is queued: {ops:?}"
+    );
+    assert_eq!(
+        db.node_by_uid(&real)
+            .unwrap()
+            .map(|node| node.name)
+            .as_deref(),
+        Some("d"),
+        "the landed row has the name the file has here"
+    );
+    assert_eq!(
+        db.lid_of(&real).unwrap(),
+        Some(lid),
+        "one row, the one made here"
+    );
+}
+
 /// A rename queued against the row Drive listed for a folder still landing
 /// follows the folder when that row is merged into the landing one (B140).
 #[test]
@@ -4649,6 +4948,54 @@ fn a_withdrawn_create_s_trash_names_the_landed_node_while_the_placeholder_row_re
     assert_eq!(db.pending_ops().unwrap()[0].uid, real);
 }
 
+/// The drain found the node a withdrawn create made, under the name it was sent
+/// with before a rename. From then on the trash is that node's: a retry reads
+/// its uid, and only a new file under the node's own name waits for it
+/// (`docs/BUGS.md` B349).
+#[test]
+fn a_withdrawn_create_s_trash_is_pointed_at_the_node_it_made() {
+    let db = Db::open_in_memory().unwrap();
+    let (parent, sent_in) = (uid("parent").to_string(), uid("sent-in").to_string());
+    let (id, _) = db
+        .enqueue_op(&PendingOp {
+            id: 0,
+            kind: OP_CREATE.to_string(),
+            uid: "local~sent".to_string(),
+            parent_uid: Some(parent.clone()),
+            name: Some("new.txt".to_string()),
+            blob_path: Some("/staging/sent".to_string()),
+            meta_json: Some("{}".to_string()),
+            created_at: 1,
+            attempts: 0,
+            last_error: None,
+            next_attempt_at: 0,
+        })
+        .unwrap();
+    db.record_op_failure(id, "no answer", 0).unwrap();
+    assert!(db.delete_ops_for_uid("local~sent").unwrap().is_empty());
+
+    let real = uid("real");
+    db.point_trash_at(id, "local~sent", &real.to_string(), &sent_in, "old.txt")
+        .unwrap();
+
+    let op = db
+        .next_due_op(1)
+        .unwrap()
+        .expect("the trash is still queued");
+    assert_eq!((op.id, op.kind.as_str()), (id, OP_TRASH));
+    assert_eq!(op.uid, real.to_string());
+    assert!(
+        db.has_pending_trash_named("old.txt", Some(&sent_in))
+            .unwrap()
+    );
+    assert!(
+        !db.has_pending_trash_named("new.txt", Some(&parent))
+            .unwrap()
+    );
+    assert_eq!(db.complete_trash_op(id, &real).unwrap(), ["/staging/sent"]);
+    assert!(db.pending_ops().unwrap().is_empty());
+}
+
 /// A file deleted after its create was sent and failed may still have been
 /// made: the answer can be lost after Drive made it. Its trash keeps the
 /// create's folder and blob to find that node by, and holds the name in the
@@ -4696,8 +5043,8 @@ fn a_create_withdrawn_after_it_failed_queues_a_trash_that_keeps_its_blob() {
 
     let local = NodeUid::new(VolumeId::from("local"), LinkId::from("sent"));
     assert_eq!(
-        db.complete_trash_op(sent, &local).unwrap().as_deref(),
-        Some("/staging/sent")
+        db.complete_trash_op(sent, &local).unwrap(),
+        ["/staging/sent"]
     );
     assert!(db.pending_ops().unwrap().is_empty());
 }
@@ -8609,10 +8956,10 @@ fn baseline_rows_are_counted_per_folder() {
     assert_eq!(counts.get(&empty), None);
 }
 
-/// A daemon killed mid-pass leaves its folder in `syncing`; the next start
-/// says `error` instead and keeps the time of the last finished pass.
+/// A daemon stopped mid-pass leaves its folder in `syncing`; the next start
+/// says `interrupted` instead and keeps the time of the last finished pass.
 #[test]
-fn folders_left_syncing_are_reset_to_error() {
+fn folders_left_syncing_are_reset_to_interrupted() {
     let db = Db::open_in_memory().unwrap();
     let busy = db.sync_folder_add("/home/me/Busy", "v~busy", "s").unwrap();
     let idle = db.sync_folder_add("/home/me/Idle", "v~idle", "s").unwrap();
@@ -8620,7 +8967,7 @@ fn folders_left_syncing_are_reset_to_error() {
     db.sync_folder_set_state(idle, "idle", 200).unwrap();
     assert_eq!(db.sync_folders_reset_syncing().unwrap(), 1);
     let busy = db.sync_folder_get(busy).unwrap().unwrap();
-    assert_eq!((busy.state.as_str(), busy.last_sync), ("error", 100));
+    assert_eq!((busy.state.as_str(), busy.last_sync), ("interrupted", 100));
     let idle = db.sync_folder_get(idle).unwrap().unwrap();
     assert_eq!((idle.state.as_str(), idle.last_sync), ("idle", 200));
 }
@@ -8634,6 +8981,7 @@ fn walked(rel: &str, is_dir: bool) -> SavedWalkItem {
         size: 2,
         revision: (!is_dir).then(|| "r".into()),
         sha1: None,
+        document: false,
     }
 }
 
@@ -9103,7 +9451,8 @@ fn removing_a_local_tree_takes_only_that_tree() {
 }
 
 /// The conflict sweep's two queries: names holding the marker, then the
-/// original beside each. Trashed files and folders are neither.
+/// original beside each. Trashed files, files under a trashed folder and
+/// folders are neither.
 #[test]
 fn conflict_copies_and_their_originals_are_found_by_name() {
     let db = Db::open_in_memory().unwrap();
@@ -9118,6 +9467,13 @@ fn conflict_copies_and_their_originals_are_found_by_name() {
         file("elsewhere", "other", "a.txt", 1),
         trashed,
         folder("dir", Some("root"), "d (sync-conflict pc 20261214)"),
+        {
+            let mut bin = folder("bin", Some("root"), "Thrown away");
+            bin.trashed = true;
+            bin
+        },
+        folder("inner", Some("bin"), "Inner"),
+        file("under", "inner", "c (sync-conflict pc 20261214).txt", 1),
     ])
     .unwrap();
 
@@ -9227,4 +9583,321 @@ fn a_create_holds_the_name_it_was_sent_under_from_other_creates() {
     db.delete_op(id).unwrap();
     db.wake_ops_waiting_for("f.txt").unwrap();
     assert_eq!(due(waiting), 0);
+}
+
+/// A photo whose file `store_file_locations` can answer for.
+fn unlocated(uid: &str, capture_time: i64, hash: &str) -> TimelineRow {
+    TimelineRow {
+        name: Some(format!("{uid}.jpg")),
+        media_type: Some("image/jpeg".into()),
+        content_hash: Some(hash.into()),
+        resolved_at: Some(1),
+        ..TimelineRow::new(uid, capture_time)
+    }
+}
+
+fn found(uid: &str, at: Option<(f64, f64)>) -> FileLocation {
+    FileLocation {
+        uid: uid.into(),
+        location: Ok(at),
+    }
+}
+
+/// The map's whole complaint: a photo read once stays located, through a
+/// change on Drive, a new metadata read and a rewritten timeline.
+#[test]
+fn a_location_read_from_a_file_survives_every_refresh() {
+    let db = Db::open_in_memory().unwrap();
+    db.photos_replace(&[unlocated("a", 200, "h1"), unlocated("b", 100, "h2")])
+        .unwrap();
+    assert_eq!(db.file_locations_wanted(0, 10).unwrap(), ["a", "b"]);
+
+    let gained = db
+        .store_file_locations(&[found("a", Some(BERLIN)), found("b", None)], 0)
+        .unwrap();
+    assert_eq!(gained, 1);
+    let located = |db: &Db| -> Vec<String> {
+        db.photo_map_points("[]")
+            .unwrap()
+            .into_iter()
+            .map(|point| point.uid)
+            .collect()
+    };
+    assert_eq!(located(&db), ["a"]);
+    assert_eq!(
+        db.file_location_counts().unwrap(),
+        FileLocationCounts { read: 2, left: 0 }
+    );
+
+    // Drive says the photo changed, and its metadata is read again: Proton
+    // still lists no location, and the file's own is kept.
+    db.photos_apply_events("cursor", "1", &[], &["a".into()], false, false)
+        .unwrap();
+    let generation = db.photo_projection_generation().unwrap();
+    assert!(
+        db.photos_resolve_at(generation, &[unlocated("a", 200, "h1")])
+            .unwrap()
+    );
+    assert_eq!(located(&db), ["a"]);
+    // The whole timeline is written anew.
+    db.photos_replace(&[unlocated("a", 200, "h1"), unlocated("b", 100, "h2")])
+        .unwrap();
+    assert_eq!(located(&db), ["a"]);
+    assert_eq!(towns(&db).len(), 1);
+    assert!(db.file_locations_wanted(0, 10).unwrap().is_empty());
+}
+
+/// New bytes may have been taken elsewhere, so they are read again.
+#[test]
+fn new_content_is_read_for_its_location_again() {
+    let db = Db::open_in_memory().unwrap();
+    db.photos_replace(&[unlocated("a", 200, "h1")]).unwrap();
+    db.store_file_locations(&[found("a", Some(BERLIN))], 0)
+        .unwrap();
+    db.photos_replace(&[unlocated("a", 200, "h2")]).unwrap();
+    assert!(db.photo_map_points("[]").unwrap().is_empty());
+    assert_eq!(db.file_locations_wanted(0, 10).unwrap(), ["a"]);
+}
+
+/// A file that can't be read waits longer each time, and what Proton itself
+/// lists is never replaced or read.
+#[test]
+fn an_unreadable_file_is_tried_less_and_less_often() {
+    let db = Db::open_in_memory().unwrap();
+    db.photos_replace(&[
+        located("known", 300, "IMG_1.JPG", BERLIN),
+        unlocated("a", 200, "h1"),
+        TimelineRow {
+            media_type: Some("video/mp4".into()),
+            name: Some("clip.mp4".into()),
+            ..unlocated("clip", 100, "h2")
+        },
+    ])
+    .unwrap();
+    let failed = [FileLocation {
+        uid: "a".into(),
+        location: Err(()),
+    }];
+    assert_eq!(db.file_locations_wanted(0, 10).unwrap(), ["a"]);
+    db.store_file_locations(&failed, 0).unwrap();
+    assert!(db.file_locations_wanted(599, 10).unwrap().is_empty());
+    assert_eq!(db.file_locations_wanted(600, 10).unwrap(), ["a"]);
+    db.store_file_locations(&failed, 600).unwrap();
+    assert!(db.file_locations_wanted(1_799, 10).unwrap().is_empty());
+    assert_eq!(db.file_locations_wanted(1_800, 10).unwrap(), ["a"]);
+    assert_eq!(db.file_location_counts().unwrap().left, 1);
+}
+
+/// The map shows photos far from any town and leaves out hidden ones and the
+/// second file of a shot.
+#[test]
+fn the_map_has_every_located_photo_once() {
+    let db = Db::open_in_memory().unwrap();
+    db.photos_replace(&[
+        located("sea", 500, "IMG_9.JPG", (-40.0, -120.0)),
+        located("hidden", 400, "IMG_5.JPG", BERLIN),
+        located("jpeg", 300, "IMG_3.JPG", BERLIN),
+        located("raw", 300, "IMG_3.CR2", BERLIN),
+        located("null", 200, "IMG_2.JPG", (0.0, 0.0)),
+    ])
+    .unwrap();
+    let points = db.photo_map_points(r#"["hidden"]"#).unwrap();
+    let shown: Vec<(&str, bool)> = points
+        .iter()
+        .map(|point| (point.uid.as_str(), point.place_id.is_some()))
+        .collect();
+    assert_eq!(shown, [("sea", false), ("jpeg", true)]);
+}
+
+/// A photo Drive gives nothing for is not asked for at every poll, and a
+/// known photo that changed does not count as a library being set up.
+#[test]
+fn a_photo_drive_has_no_answer_for_is_settled() {
+    let db = Db::open_in_memory().unwrap();
+    db.photos_replace(&[unlocated("a", 200, "h1"), TimelineRow::new("gone", 100)])
+        .unwrap();
+    assert_eq!(db.photos_never_resolved().unwrap(), 1);
+    let generation = db.photo_projection_generation().unwrap();
+    assert!(db.photos_settle_at(generation, &["gone"], 5).unwrap());
+    assert!(db.photos_pending().unwrap().is_empty());
+    assert!(!db.photos_settle_at(generation + 1, &["gone"], 5).unwrap());
+
+    db.photos_apply_events("cursor", "1", &[], &["a".into()], false, false)
+        .unwrap();
+    assert_eq!(db.photos_pending().unwrap(), ["a"]);
+    assert_eq!(db.photos_never_resolved().unwrap(), 0);
+
+    // A restart asks once more for the photos that never got a name.
+    db.photos_retry_unnamed().unwrap();
+    assert_eq!(db.photos_pending().unwrap(), ["a", "gone"]);
+}
+
+/// Another program's catalog is read, never written, and a layout this does
+/// not know is an error.
+#[test]
+fn gallery_locations_are_read_from_its_catalog() {
+    let dir = std::env::temp_dir().join(format!("pdfs-gallery-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("catalog.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert!(gallery_locations(&path).is_err());
+    conn.execute_batch(
+        "CREATE TABLE photo_locations (account TEXT, volume TEXT, node TEXT, revision TEXT, \
+             latitude REAL, longitude REAL);
+         INSERT INTO photo_locations VALUES ('u', 'v', 'a', 'r', 52.5, 13.4), \
+             ('u', 'v', 'b', 'r', NULL, NULL);",
+    )
+    .unwrap();
+    let mut read = gallery_locations(&path).unwrap();
+    read.sort_by(|a, b| a.uid.cmp(&b.uid));
+    let read: Vec<_> = read.into_iter().map(|p| (p.uid, p.location)).collect();
+    assert_eq!(
+        read,
+        [
+            ("v~a".to_owned(), Ok(Some((52.5, 13.4)))),
+            ("v~b".to_owned(), Ok(None))
+        ]
+    );
+    assert!(gallery_locations(&dir.join("missing.db")).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every migration a release has shipped, with the start of its SHA-256.
+///
+/// A database in use ran these texts. One changed afterwards gives a new
+/// database other tables than an upgraded one, under the same version number
+/// (`docs/BUGS.md` B56). Add a migration here once a release has it, and write
+/// a new one instead of changing one that is listed.
+const RELEASED_MIGRATIONS: &[(&str, &str)] = &[
+    ("MIGRATION_V1", "7f8b72f24f695d23"),
+    ("MIGRATION_V2", "0a6f40d47e083131"),
+    ("MIGRATION_V3", "3ae4c688b2ec6787"),
+    ("MIGRATION_V4", "ec4775a8aa6800f7"),
+    ("MIGRATION_V5", "830d120a13a5f932"),
+    ("MIGRATION_V6", "c5cc90c9a0a3443e"),
+    ("MIGRATION_V7", "e23daabc24252091"),
+    ("MIGRATION_V8", "37d1c607147fd4ae"),
+    ("MIGRATION_V9", "37f63f6cce2ae178"),
+    ("MIGRATION_V10", "cb33300a947b55fb"),
+    ("MIGRATION_V11", "be8af3cee1fa97c5"),
+    ("MIGRATION_V12", "0eaf888e25f09753"),
+    ("MIGRATION_V13", "b03591a5bdc1c54d"),
+    ("MIGRATION_V14", "3578722d5f1c4d02"),
+    ("MIGRATION_V15", "6a4839a379512c7a"),
+    ("MIGRATION_V16", "3f440bd9168df3dd"),
+    ("MIGRATION_V17", "9eb563d9aacbe945"),
+    ("MIGRATION_V18", "fc24dacf2a946024"),
+    ("MIGRATION_V19", "67fc7bc20c65c918"),
+    ("MIGRATION_V20", "9f774d6cf93bc8be"),
+    ("MIGRATION_V21", "cfeaec40cd794cf1"),
+    ("MIGRATION_V22", "38b71b11e30fad17"),
+    ("MIGRATION_V24", "8d01153bf467e085"),
+    ("MIGRATION_V25", "5a0a54543ae2d91d"),
+    ("MIGRATION_V26", "28886561368855cb"),
+    ("MIGRATION_V27", "c9271ee571776445"),
+    ("MIGRATION_V28", "cfa0cc7e27d366b0"),
+    ("MIGRATION_V29", "133452df406495f3"),
+    ("MIGRATION_V30", "f0ef36bb994dfc80"),
+    ("MIGRATION_V31", "2ee8abeda7c0220f"),
+    ("MIGRATION_V32", "c17a0236de070977"),
+    ("MIGRATION_V33", "c1504b4ea7170b73"),
+    ("MIGRATION_V34", "b2dcb2b1934c185d"),
+    ("MIGRATION_V35", "2036aa254c7770d7"),
+    ("MIGRATION_V36", "f368734303e9f68a"),
+    ("MIGRATION_V37", "539297cce7857b34"),
+    ("MIGRATION_V38", "f1dcf054513fa585"),
+    ("MIGRATION_V39", "4f13b9ea724bbd44"),
+    ("MIGRATION_V40", "d7e12938b33e51ad"),
+    ("MIGRATION_V41", "cf66b47961bedbc0"),
+    ("MIGRATION_V42", "34cc36f4387b536f"),
+    ("MIGRATION_V43", "9d8cb8458e0d0e7c"),
+    ("MIGRATION_V44", "67479bd4aafc8776"),
+    ("MIGRATION_V45_FOLDERS", "70044c216e8c2914"),
+    ("MIGRATION_V45_MOUNTS", "0286b6ef61bdc8b2"),
+    ("MIGRATION_V46", "c87c5e283e164619"),
+    ("MIGRATION_V46_ALBUM_PHOTOS", "c18107f401a592c2"),
+    ("MIGRATION_V47", "5f14d6134c38d0b5"),
+    ("MIGRATION_V48", "77f20d8f41439adb"),
+    ("MIGRATION_V49", "afdba2ac5107bdaf"),
+    ("MIGRATION_V49_COLUMNS", "ddba93d580078b2b"),
+    ("MIGRATION_V50", "8c85fc8b1b296324"),
+    ("MIGRATION_V51", "d126d6aa227e4f3f"),
+    ("MIGRATION_V52", "16a5e3efd6b9cb29"),
+    ("MIGRATION_V53", "5076ca6b8d62c4e0"),
+    ("MIGRATION_V54", "7baa1e5d043ec55e"),
+];
+
+#[test]
+fn a_released_migration_is_never_changed() {
+    use sha2::{Digest, Sha256};
+    let mut texts = std::collections::BTreeMap::new();
+    for part in include_str!("migrations.rs")
+        .split("\nconst MIGRATION_")
+        .skip(1)
+    {
+        // V22 is a list of texts, compared whole.
+        let (name, rest) = part.split_once(": ").unwrap();
+        let sql = match rest.strip_prefix("&str = \"") {
+            Some(text) => text.split_once("\";").unwrap().0,
+            None => {
+                rest.split_once("= [")
+                    .unwrap()
+                    .1
+                    .split_once("\n];")
+                    .unwrap()
+                    .0
+            }
+        };
+        texts.insert(format!("MIGRATION_{name}"), sql);
+    }
+    for (name, hash) in RELEASED_MIGRATIONS {
+        let sql = texts
+            .remove(*name)
+            .unwrap_or_else(|| panic!("{name} is gone, and databases in use still need it"));
+        let now: String = Sha256::digest(sql.as_bytes())
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(now, *hash, "{name} was released: add a new migration");
+    }
+    // Only the newest version can be one no release has yet.
+    let newest = format!("MIGRATION_V{SCHEMA_VERSION}");
+    for name in texts.keys() {
+        assert!(name.starts_with(&newest), "list {name} as released");
+    }
+}
+
+/// B320, B385: the bytes of each upload are noted once, a file keeps only the
+/// newest few, and a restart keeps them.
+#[test]
+fn uploads_are_noted_until_their_revision_is_known() {
+    let dir = std::env::temp_dir().join(format!("pdfs-sent-uploads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pdfs.db");
+    let db = Db::open(&path).unwrap();
+    for n in 0..SENT_UPLOADS_KEPT + 3 {
+        db.note_sent_upload("vol~file", &format!("SHA{n}"), n)
+            .unwrap();
+        db.note_sent_upload("vol~file", &format!("sha{n}"), n)
+            .unwrap();
+    }
+    db.note_sent_upload("vol~other", "sha0", 0).unwrap();
+    drop(db);
+
+    let db = Db::open(&path).unwrap();
+    let kept = |uid: &str, now| {
+        (0..SENT_UPLOADS_KEPT + 3)
+            .filter(|n| db.sent_upload(uid, &format!("Sha{n}"), now).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let newest: Vec<i64> = (3..SENT_UPLOADS_KEPT + 3).collect();
+    assert_eq!(kept("vol~file", 20), newest);
+    assert_eq!(kept("vol~other", 20), [0]);
+    assert!(kept("vol~file", OWN_SEALED_TTL_MS + 100).is_empty());
+
+    db.clear_sent_uploads("vol~file").unwrap();
+    assert!(kept("vol~file", 20).is_empty());
+    assert_eq!(kept("vol~other", 20), [0]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

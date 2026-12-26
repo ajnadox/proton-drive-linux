@@ -1,7 +1,7 @@
 # Maintainer: Nils Pukropp <contact@narl.io>
 
 pkgname=proton-drive-for-linux-bin
-pkgver=4.4.0
+pkgver=4.5.0
 pkgrel=1
 pkgdesc="Unofficial Proton Drive client: FUSE files-on-demand mount, CLI, GTK4 app, tray (binaries)"
 arch=('x86_64' 'aarch64')
@@ -30,8 +30,8 @@ _tag="v$pkgver"
 # tree under one directory.
 source_x86_64=("proton-drive-linux-$pkgver-x86_64.tar.gz::$_repo/releases/download/$_tag/proton-drive-linux-$pkgver-x86_64.tar.gz")
 source_aarch64=("proton-drive-linux-$pkgver-aarch64.tar.gz::$_repo/releases/download/$_tag/proton-drive-linux-$pkgver-aarch64.tar.gz")
-# update.sh fills in both at each release; 4.4.0 had no aarch64 tarball.
-sha256sums_x86_64=('1fcc792aa47f93da88aa6140d140ed9d2cdfc2449ada5d555b407eb348515cd8')
+# update.sh fills in both at each release; 4.5.0 had no aarch64 tarball.
+sha256sums_x86_64=('e93d21e06e77b4ba89baba9f70a83c6f564a0d80e69ce9879f9b5d5dffb072c5')
 sha256sums_aarch64=('SKIP')
 
 package() {

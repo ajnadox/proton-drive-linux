@@ -12,6 +12,7 @@ macro_rules! request {
             | ::pdfs_core::control::Request::RenameDevice { .. }
             | ::pdfs_core::control::Request::DeleteDevice { .. }
             | ::pdfs_core::control::Request::AdoptDevice { .. }
+            | ::pdfs_core::control::Request::RegisterDevice
             | ::pdfs_core::control::Request::MigrateDevice { .. }
             | ::pdfs_core::control::Request::AddSyncFolder { .. }
             | ::pdfs_core::control::Request::AttachSyncFolder { .. }
@@ -66,6 +67,10 @@ pub(super) fn answer(ask: &Ask<'_>, request: CtlRequest) -> CtlResponse {
             Ok(message) => CtlResponse::Ok { message },
             Err(e) => CtlResponse::error(e),
         },
+        CtlRequest::RegisterDevice => match core.devices().register_device() {
+            Ok(message) => CtlResponse::Ok { message },
+            Err(e) => CtlResponse::error(e),
+        },
         CtlRequest::MigrateDevice { uid } => match core.devices().migrate_device(&uid) {
             Ok(message) => CtlResponse::Ok { message },
             Err(e) => CtlResponse::error(e),
@@ -74,7 +79,11 @@ pub(super) fn answer(ask: &Ask<'_>, request: CtlRequest) -> CtlResponse {
             // Registering the device and uploading a folder tree far outlasts the
             // socket read timeout, so ack immediately and work on a background
             // thread. The folder appears in ListSyncFolders once the row lands;
-            // completion (and any failures) go to the activity log.
+            // completion (and any failures) go to the activity log. Only the
+            // question which computer this is has to be asked before that.
+            if let Err(e) = core.devices().ask_which_computer() {
+                return CtlResponse::error(e);
+            }
             let core = core.clone();
             let path = PathBuf::from(&local_path);
             if let Err(error) = core
@@ -183,6 +192,10 @@ pub(super) fn answer(ask: &Ask<'_>, request: CtlRequest) -> CtlResponse {
         },
         CtlRequest::SyncNow { id } => {
             core.sync_now(id);
+            // Asked for by the app and `pdfs` once they changed the patterns.
+            if id.is_none() {
+                core.profile().resume_save();
+            }
             CtlResponse::Ok {
                 message: match id {
                     Some(id) => format!("reconciling folder {id}"),
@@ -256,42 +269,30 @@ pub(super) fn answer(ask: &Ask<'_>, request: CtlRequest) -> CtlResponse {
                 CtlRequest::RestoreSyncFolders { items } => (None, items),
                 _ => unreachable!("matched above"),
             };
-            // Like AddSyncFolder: each restored folder downloads a whole tree,
-            // which outlasts the socket timeout. Ack, then work.
-            let core = core.clone();
-            if let Err(error) =
-                core.services
-                    .clone()
-                    .spawn_job("pdfs-restore-sync-folders", move || {
-                        match core.restore_sync_folders(&items, device.as_deref()) {
-                            Ok(outcome) => {
-                                core.profile().touch_profile();
-                                if !outcome.complete() {
-                                    warn!(skipped = ?outcome.skipped, "restore skipped folders");
-                                }
-                                core.log_activity(
-                                    ActivityKind::Download,
-                                    outcome.summary(),
-                                    outcome.skipped.join("; "),
-                                    outcome.complete(),
-                                );
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "restore failed");
-                                core.log_activity(
-                                    ActivityKind::Download,
-                                    "restore folders",
-                                    &e,
-                                    false,
-                                );
-                            }
-                        }
-                    })
-            {
-                tracing::warn!(%error, "could not start pdfs-restore-sync-folders");
-            }
-            CtlResponse::Ok {
-                message: "restoring folders".to_string(),
+            // Answered once the folders are attached, not before: the sync
+            // engine downloads them, so this is a few calls to Drive, and
+            // what was skipped, and why, is the answer (`docs/BUGS.md` B269).
+            match core.restore_sync_folders(&items, device.as_deref()) {
+                Ok(outcome) => {
+                    if outcome.restored > 0 {
+                        core.profile().touch_profile();
+                    }
+                    if !outcome.complete() {
+                        warn!(problems = outcome.problems(), "restore was not complete");
+                    }
+                    core.log_activity(
+                        ActivityKind::Download,
+                        outcome.summary(),
+                        outcome.problems(),
+                        outcome.complete(),
+                    );
+                    outcome.into_reply()
+                }
+                Err(e) => {
+                    warn!(error = %e, "restore failed");
+                    core.log_activity(ActivityKind::Download, "restore folders", &e, false);
+                    CtlResponse::error(e)
+                }
             }
         }
         // `control` only hands over what `request!` matches.

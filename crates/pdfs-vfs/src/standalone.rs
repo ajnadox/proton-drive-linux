@@ -10,27 +10,30 @@
 //! they write lands on the fake Drive (`docs/WINDOWS.md`, gap 6).
 //!
 //! What a daemon adds is left out: the link is a flag the caller sets, there
-//! are no thumbnails, no activity log, no recovery after an unclean stop, and
-//! the access a node has is what the tree and the store record. The Windows
+//! are no thumbnails, no recovery after an unclean stop, and the access a node has is what the tree and the store record. The Windows
 //! daemon (step 8) brings its own host for those.
 
 use std::fs::File;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use pdfs_core::control::ActivityKind;
+use futures::StreamExt as _;
+use pdfs_core::control::{ActivityEntry, ActivityKind};
+use pdfs_core::lifecycle::ServiceBoard;
 use pdfs_core::lockrank::Ranked;
+use pdfs_core::timestamp::now_secs;
 use pdfs_core::transfers::TransferRegistry;
+use pdfs_core::{CoreError, CoreResult};
 use pdfs_drive::{DriveApi, is_network_error};
 use pdfs_store::cache::ContentCache;
 use pdfs_store::db::{Db, OP_TRASH};
 use proton_drive_rs::proton_sdk::api::ResponseCode;
 use proton_drive_rs::proton_sdk::error::{ProtonApiError, ProtonError};
 use proton_drive_rs::proton_sdk::ids::{DriveEventId, NodeUid};
-use proton_drive_rs::{DriveEvent, Node, Thumbnail};
+use proton_drive_rs::{DriveEvent, Node, NodeMoveItem, Thumbnail};
 use tokio::runtime::Handle;
 use tracing::{debug, warn};
 
@@ -44,7 +47,9 @@ use crate::nodes::is_unrevised;
 use crate::open::{Intervals, WriteHandle};
 use crate::pio::FileExt as _;
 use crate::reads::{ReadState, Reads, ReadsHost};
-use crate::tree::{NodeError, State};
+use crate::revisions::{Revisions, RevisionsHost};
+use crate::trash::{Trash, TrashHost, TrashState};
+use crate::tree::{NodeError, State, StateGuard};
 use crate::writes::WriteState;
 
 /// How long a call the drain waits on may go without an answer.
@@ -60,13 +65,17 @@ const CACHED_FILL_BUDGET: u64 = 64 * 1024 * 1024;
 /// does not list yet.
 const READ_BACK_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
 
-/// Whether Drive can be reached, as the caller says.
+/// Whether Drive can be reached, as the caller says, and the limits its reads
+/// count toward.
 #[derive(Clone)]
-struct Link(Arc<AtomicBool>);
+struct Link {
+    online: Arc<AtomicBool>,
+    transfers: Arc<TransferRegistry>,
+}
 
 impl ReadsHost for Link {
     fn is_online(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.online.load(Ordering::Acquire)
     }
 
     fn wait_online(&self, _budget: Duration) -> bool {
@@ -92,6 +101,21 @@ impl ReadsHost for Link {
     fn landed_uid(&self, _uid: &NodeUid) -> Option<NodeUid> {
         None
     }
+
+    fn transfers(&self) -> Option<&TransferRegistry> {
+        Some(&self.transfers)
+    }
+}
+
+/// How long an upload of `len` bytes may take while `sharing` uploads share a
+/// cap of `cap` bytes per second (0 for none). Under a low cap, a fixed rate
+/// would end every attempt at a large file before its last byte.
+fn upload_time(len: u64, cap: u64, sharing: u64) -> Duration {
+    let slowest = match cap {
+        0 => SLOWEST_UPLOAD,
+        cap => SLOWEST_UPLOAD.min((cap / sharing.max(1)).max(1)),
+    };
+    CALL_TIMEOUT + Duration::from_secs(len / slowest)
 }
 
 fn lost_link(error: &ProtonError, what: &str) -> bool {
@@ -132,7 +156,11 @@ struct Inner {
     reads: Reads<Link>,
     drain: DrainState,
     transfers: Arc<TransferRegistry>,
+    /// How many drain workers were started.
+    workers: AtomicUsize,
     link: Link,
+    trash: TrashState,
+    jobs: ServiceBoard,
     stopping: AtomicBool,
     root: NodeUid,
 }
@@ -159,7 +187,11 @@ impl DriveHost {
         writes: WriteState,
         root: NodeUid,
     ) -> Self {
-        let link = Link(Arc::new(AtomicBool::new(true)));
+        let transfers = TransferRegistry::new();
+        let link = Link {
+            online: Arc::new(AtomicBool::new(true)),
+            transfers: transfers.clone(),
+        };
         let read_state = ReadState::default();
         let reads = Reads::new(
             read_state.clone(),
@@ -179,8 +211,11 @@ impl DriveHost {
             read_state,
             reads,
             drain: DrainState::default(),
-            transfers: TransferRegistry::new(),
+            transfers,
+            workers: AtomicUsize::new(1),
             link,
+            trash: TrashState::default(),
+            jobs: ServiceBoard::default(),
             stopping: AtomicBool::new(false),
             root,
         }))
@@ -201,10 +236,38 @@ impl DriveHost {
         }
     }
 
+    /// What is being uploaded and downloaded, and the bandwidth limits. Give it
+    /// to whatever else moves bytes, so the limits hold for all of it.
+    pub fn transfers(&self) -> &Arc<TransferRegistry> {
+        &self.0.transfers
+    }
+
+    /// Drive's trash, over this host.
+    pub fn trash(&self) -> Trash {
+        Trash::new(
+            self.0.drive.clone(),
+            self.0.rt.clone(),
+            self.0.db.clone(),
+            self.0.jobs.clone(),
+            self.0.writes.clone(),
+            self.0.trash.clone(),
+            Arc::new(self.clone()),
+        )
+    }
+
+    /// The versions of a file, over this host.
+    pub fn revisions(&self) -> Revisions {
+        Revisions::new(
+            self.0.drive.clone(),
+            self.0.rt.clone(),
+            Arc::new(self.clone()),
+        )
+    }
+
     /// Say whether Drive can be reached. Offline, the drain claims nothing and
     /// every change waits in the queue; back online, it goes on at once.
     pub fn set_online(&self, online: bool) {
-        self.0.link.0.store(online, Ordering::Release);
+        self.0.link.online.store(online, Ordering::Release);
         if online {
             self.drain().wake();
         }
@@ -214,7 +277,9 @@ impl DriveHost {
     /// returned handle is dropped, which lets each finish the op it has.
     pub fn start_drain(&self, workers: usize) -> DrainWorkers {
         self.0.stopping.store(false, Ordering::Release);
-        let threads = (0..workers.max(1))
+        let workers = workers.max(1);
+        self.0.workers.store(workers, Ordering::Relaxed);
+        let threads = (0..workers)
             .map(|n| {
                 let host = self.clone();
                 std::thread::Builder::new()
@@ -302,6 +367,61 @@ fn node_failure(error: NodeError) -> HostError {
     }
 }
 
+impl TrashHost for DriveHost {
+    fn invalidate_listings_of(&self, parents: &[NodeUid]) {
+        let mut st = StateGuard::new(self.0.tree.lock(), &self.0.db);
+        for parent in parents {
+            if let Some(&ino) = st.by_uid.get(parent) {
+                st.invalidate_listing(ino);
+            }
+        }
+    }
+
+    fn drop_local(&self, uids: &[NodeUid]) {
+        {
+            let mut st = StateGuard::new(self.0.tree.lock(), &self.0.db);
+            for uid in uids {
+                st.forget(uid);
+            }
+        }
+        for uid in uids {
+            self.0.cache.evict(uid);
+            self.0.read_state.evict(uid);
+        }
+    }
+
+    fn changed(&self) {}
+}
+
+impl RevisionsHost for DriveHost {
+    fn require_writable(&self, uid: &NodeUid, what: &str) -> CoreResult<()> {
+        self.require_uid(uid)
+            .map_err(|_| CoreError::denied(format!("{what}: not allowed")))
+    }
+
+    fn content_replaced(&self, uid: &NodeUid) {
+        // A restore may bring back the very revision an upload of ours
+        // replaced, which a listing would otherwise take for a late one
+        // (`docs/BUGS.md` B334).
+        self.0.writes.forget_sealed(uid);
+        self.0.cache.evict(uid);
+        self.0.read_state.evict(uid);
+        let mut st = StateGuard::new(self.0.tree.lock(), &self.0.db);
+        let parent = st
+            .by_uid
+            .get(uid)
+            .and_then(|ino| st.entries.get(ino))
+            .map(|entry| entry.parent);
+        if let Some(parent) = parent {
+            st.invalidate_listing(parent);
+        }
+    }
+
+    fn log_activity(&self, kind: ActivityKind, target: String, detail: String, ok: bool) {
+        DrainHost::log_activity(self, kind, target, detail, ok);
+    }
+}
+
 impl DrainHost for DriveHost {
     fn block_on_bounded<T>(
         &self,
@@ -339,6 +459,16 @@ impl DrainHost for DriveHost {
     ) {
         let target = target.into();
         debug!(?kind, target, %detail, ok, "activity");
+        let entry = ActivityEntry {
+            time: now_secs(),
+            kind,
+            target,
+            detail: detail.to_string(),
+            ok,
+        };
+        if let Err(error) = self.0.db.activity_add(&entry) {
+            warn!(%error, "could not record activity");
+        }
     }
 
     fn access_changed(&self, _inos: &[u64]) {}
@@ -352,7 +482,9 @@ impl DrainHost for DriveHost {
     fn idle_recovery(&self, _online: bool) {}
 
     fn rename_remote(&self, uid: &NodeUid, name: &str) -> Result<(), ProtonError> {
-        let renamed = self.block_on_bounded(self.0.drive.rename_node(uid, name, None));
+        let media_type = self.0.tree.lock().media_type_renamed(uid, name);
+        let rename = self.0.drive.rename_node(uid, name, media_type.as_deref());
+        let renamed = self.block_on_bounded(rename);
         self.forget_sdk_node(uid);
         renamed
     }
@@ -363,15 +495,27 @@ impl DrainHost for DriveHost {
         parent: &NodeUid,
         target_name: Option<&str>,
     ) -> Result<(), ProtonError> {
-        // Two requests where the daemon sends one: enough for a host whose
-        // Drive is the fake one or a test account.
-        let moved = self.block_on_bounded(self.0.drive.move_node(uid, parent));
+        let item = NodeMoveItem {
+            uid: uid.clone(),
+            target_name: target_name.map(str::to_string),
+            new_media_type: target_name
+                .and_then(|name| self.0.tree.lock().media_type_renamed(uid, name)),
+        };
+        let moved = self.block_on_bounded(async {
+            let moves = self
+                .0
+                .drive
+                .move_nodes_streaming(vec![item], parent.clone());
+            match std::pin::pin!(moves).next().await {
+                Some(Ok((_, outcome))) => outcome,
+                Some(Err(error)) => Err(error),
+                None => Err(ProtonError::invalid_operation(format!(
+                    "move of {uid} reported no outcome"
+                ))),
+            }
+        });
         self.forget_sdk_node(uid);
-        moved?;
-        match target_name {
-            Some(name) => DrainHost::rename_remote(self, uid, name),
-            None => Ok(()),
-        }
+        moved
     }
 
     fn conflict_name(&self, name: &str, stamp: i64) -> String {
@@ -401,7 +545,8 @@ impl DrainHost for DriveHost {
     }
 
     fn upload_limit(&self, len: u64) -> Duration {
-        CALL_TIMEOUT + Duration::from_secs(len / SLOWEST_UPLOAD)
+        let workers = self.0.workers.load(Ordering::Relaxed) as u64;
+        upload_time(len, self.0.transfers.upload_cap(), workers)
     }
 
     fn fill_gaps(
@@ -565,27 +710,8 @@ impl NamespaceHost for DriveHost {
     fn lookup_child(&self, parent: u64, name: &str) -> Result<Option<(u64, NodeUid)>, HostError> {
         let st = self.0.tree.lock();
         Ok(st
-            .children
-            .get(&parent)
-            .into_iter()
-            .flatten()
-            .filter_map(|ino| st.entries.get(ino).map(|entry| (*ino, entry)))
-            .find(|(_, entry)| entry.node.name == name)
+            .child(parent, name)
             .map(|(ino, entry)| (ino, entry.uid.clone())))
-    }
-
-    fn sends_inline(&self) -> bool {
-        false
-    }
-
-    fn mint(
-        &self,
-        _parent: &NodeUid,
-        _name: &str,
-        _folder: bool,
-    ) -> Result<Option<Node>, HostError> {
-        // Never asked: nothing is sent inline.
-        Ok(None)
     }
 
     fn queue_create(
@@ -617,26 +743,11 @@ impl NamespaceHost for DriveHost {
         self.drain().landed_row_uid(ino)
     }
 
-    fn has_pending_moves_out_of(&self, uid: &NodeUid) -> Result<bool, HostError> {
-        self.0
-            .db
-            .has_pending_moves_out_of(&uid.to_string())
-            .map_err(|error| {
-                warn!(%uid, %error, "checking for moves out of a trash target failed");
-                HostError::Io
-            })
-    }
-
     fn queue_trash(&self, uid: &NodeUid, name: &str, open: bool) -> Result<(), HostError> {
         self.require_uid(uid)?;
         self.drain()
             .queue_trash_authorized(uid, name, open)
             .map_err(|_| HostError::Io)
-    }
-
-    fn trash_remote(&self, _uid: &NodeUid, _name: &str) -> Result<bool, HostError> {
-        // Nothing is sent inline: the caller queues the trash.
-        Ok(false)
     }
 
     fn remove_replaced(&self, ino: u64, uid: &NodeUid, name: &str) -> Result<(), HostError> {
@@ -699,21 +810,9 @@ impl NamespaceHost for DriveHost {
             .map_err(|_| HostError::Io)
     }
 
-    fn rename_remote(
-        &self,
-        _uid: &NodeUid,
-        _new_parent: Option<&NodeUid>,
-        _new_name: Option<&str>,
-    ) -> Result<bool, HostError> {
-        // Nothing is sent inline: the caller queues the rename.
-        Ok(false)
-    }
-
     fn wake_drain(&self) {
         self.drain().wake();
     }
-
-    fn trashed(&self, _uid: &NodeUid, _name: &str, _open: bool) {}
 }
 
 #[cfg(test)]
@@ -721,12 +820,12 @@ mod tests {
     use std::collections::HashMap;
 
     use pdfs_core::lockrank::Rank;
-    use pdfs_drive::sim::fake_drive::{Entry, FakeDrive, Faults};
+    use pdfs_drive::sim::fake_drive::{Entry, FakeClient, FakeDrive, Faults};
 
     use super::*;
     use crate::files::Files;
     use crate::namespace::{Namespace, RenameFlags};
-    use crate::tree::StateGuard;
+    use pdfs_store::db::{OP_RENAME, PendingOp};
 
     struct Scratch(std::path::PathBuf);
 
@@ -740,6 +839,7 @@ mod tests {
     /// not started.
     struct Fixture {
         drive: Arc<FakeDrive>,
+        client: FakeClient,
         host: DriveHost,
         files: Files<DriveHost>,
         namespace: Namespace<DriveHost>,
@@ -779,12 +879,12 @@ mod tests {
         let root = {
             let mut st = StateGuard::new(tree.lock(), &db);
             let ino = st.install_root(root_node);
-            st.children.insert(ino, Vec::new());
+            st.children.insert(ino, Vec::new().into());
             ino
         };
         let writes = WriteState::default();
         let host = DriveHost::new(
-            Arc::new(client),
+            Arc::new(client.clone()),
             rt.handle().clone(),
             tree.clone(),
             db.clone(),
@@ -797,11 +897,12 @@ mod tests {
                 tree.clone(),
                 db.clone(),
                 cache.clone(),
-                writes.clone(),
+                writes,
                 host.clone(),
             ),
-            namespace: Namespace::new(tree.clone(), db.clone(), cache, writes, host.clone()),
+            namespace: Namespace::new(tree.clone(), db.clone(), cache, host.clone()),
             drive,
+            client,
             host,
             tree,
             db,
@@ -836,6 +937,39 @@ mod tests {
         Some(Entry::File(Arc::new(content.to_vec())))
     }
 
+    #[test]
+    fn an_upload_under_a_low_cap_gets_the_time_it_needs() {
+        let gib = 1 << 30;
+        assert_eq!(upload_time(0, 0, 4), CALL_TIMEOUT);
+        // A cap above the slowest rate changes nothing.
+        assert_eq!(upload_time(gib, 100 << 20, 4), upload_time(gib, 0, 4));
+        // Four uploads share 64 KiB/s: each may get as little as 16.
+        let shared = upload_time(gib, 64 << 10, 4);
+        assert_eq!(shared, CALL_TIMEOUT + Duration::from_secs(gib / (16 << 10)));
+        assert!(upload_time(gib, 1, 4) > shared);
+    }
+
+    #[test]
+    fn what_reaches_drive_is_in_the_activity_log() {
+        let f = fixture("activity", FakeDrive::new());
+        f.write_new(f.root, "a.txt", b"bytes");
+        let _drain = f.host.start_drain(1);
+        assert!(f.host.wait_drained(LANDS));
+        // The upload leaves the queue before its line is written.
+        let deadline = std::time::Instant::now() + LANDS;
+        loop {
+            let items = f.db.activity_list(10).unwrap();
+            if items
+                .iter()
+                .any(|item| item.ok && item.kind == ActivityKind::Upload && item.target == "a.txt")
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{items:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// A file made and written through the services is queued, and the drain
     /// uploads it.
     #[test]
@@ -847,6 +981,23 @@ mod tests {
         let _workers = f.host.start_drain(2);
         assert!(f.host.wait_drained(LANDS));
         assert_eq!(f.on_drive("a.txt"), file(b"hello drive"));
+    }
+
+    /// A trash an earlier run queued lands. A listing that Drive answered
+    /// before that still has the file, and must not show it again (B397).
+    #[test]
+    fn a_trash_an_earlier_run_queued_hides_the_file() {
+        let drive = FakeDrive::new();
+        let uid = drive
+            .device()
+            .write("gone.txt", b"deleted before the restart");
+        let f = fixture("trash-restart", drive);
+        f.db.replace_ops_with_trash(&uid.to_string(), "gone.txt", 1)
+            .unwrap();
+        let _workers = f.host.start_drain(1);
+        assert!(f.host.wait_drained(LANDS));
+        assert_eq!(f.on_drive("gone.txt"), None);
+        assert!(f.host.0.writes.hidden().contains(&uid));
     }
 
     /// A folder, a file in it, a rename and a trash all go through the queue
@@ -869,6 +1020,56 @@ mod tests {
         assert_eq!(tree.get("d/g.txt").cloned(), file(b"one"));
         assert!(!tree.contains_key("d/f.txt"));
         assert!(!tree.contains_key("gone.txt"));
+    }
+
+    /// A rename sends the media type of the new name, in its folder or into
+    /// another.
+    #[test]
+    fn a_renamed_file_gets_the_media_type_of_its_new_name() {
+        let f = fixture("media-type", FakeDrive::new());
+        let folder = f.namespace.mkdir(f.root, "d").unwrap().ino;
+        f.write_new(f.root, "a.new", b"one");
+        let _workers = f.host.start_drain(2);
+        assert!(f.host.wait_drained(LANDS));
+        let is = |path: &str| f.drive.media_type(path);
+        assert_eq!(is("a.new").as_deref(), Some("application/octet-stream"));
+
+        let none = RenameFlags::default();
+        f.namespace
+            .rename(f.root, "a.new", f.root, "a.pdf", none)
+            .unwrap();
+        assert!(f.host.wait_drained(LANDS));
+        assert_eq!(is("a.pdf").as_deref(), Some("application/pdf"));
+        f.namespace
+            .rename(f.root, "a.pdf", folder, "b.mp4", none)
+            .unwrap();
+        assert!(f.host.wait_drained(LANDS));
+        assert_eq!(is("d/b.mp4").as_deref(), Some("video/mp4"));
+    }
+
+    /// A move under a new name is one request: the old name is taken where the
+    /// file goes, and the new one where it was (B396).
+    #[test]
+    fn a_move_under_a_new_name_meets_neither_name_on_the_way() {
+        let f = fixture("move-rename", FakeDrive::new());
+        let folder = f.namespace.mkdir(f.root, "d").unwrap().ino;
+        f.write_new(f.root, "a.txt", b"moved");
+        f.write_new(f.root, "b.txt", b"beside it");
+        f.write_new(folder, "a.txt", b"in the way");
+        let _workers = f.host.start_drain(2);
+        assert!(f.host.wait_drained(LANDS));
+
+        let none = RenameFlags::default();
+        f.namespace
+            .rename(f.root, "a.txt", folder, "b.txt", none)
+            .unwrap();
+        assert!(f.host.wait_drained(LANDS));
+        let tree = f.drive.tree();
+        assert_eq!(
+            tree.keys().collect::<Vec<_>>(),
+            ["b.txt", "d", "d/a.txt", "d/b.txt"]
+        );
+        assert_eq!(tree.get("d/b.txt").cloned(), file(b"moved"));
     }
 
     /// A write into part of a file Drive already has uploads the whole file:
@@ -963,5 +1164,196 @@ mod tests {
         let names: Vec<&str> = here.iter().map(|node| node.name.as_str()).collect();
         assert!(!names.contains(&"c.bin"), "the root still lists {names:?}");
         assert!(gone.contains(&uid.to_string()));
+    }
+
+    /// A queued rename is in the queue and in the tree at once, for whoever
+    /// holds the tree's lock. The op used to go in first: a landing that held
+    /// the lock in between saw the rename queued, kept the name the tree still
+    /// had as the user's, and wrote it to the node's row over the new one.
+    /// A listing then laid that row over Drive's answer, and the next write
+    /// to the new name made a conflict copy (B337). A rename queued over a
+    /// queued one shows it without a race: it reads no name from the tree
+    /// before it queues.
+    #[test]
+    fn a_queued_rename_is_queued_and_in_the_tree_at_once() {
+        let drive = FakeDrive::new();
+        let uid = drive.device().write("d", b"renamed");
+        let f = fixture("rename-at-once", drive);
+        let client = f.drive.client(4, Faults::none());
+        let node = f
+            ._rt
+            .block_on(DriveApi::get_node(&client, &uid))
+            .unwrap()
+            .expect("the file exists");
+        let ino = {
+            let mut st = StateGuard::new(f.tree.lock(), &f.db);
+            let ino = st.intern(f.root, node);
+            st.children.entry(f.root).or_default().push(ino);
+            ino
+        };
+        let root = f.drive.root();
+        f.host
+            .queue_rename(ino, &uid, &root, f.root, &root, "c", true)
+            .unwrap();
+
+        let queued_name = || {
+            f.db.pending_ops()
+                .unwrap()
+                .into_iter()
+                .find(|op| op.kind == OP_RENAME && op.uid == uid.to_string())
+                .and_then(|op| op.name)
+        };
+        std::thread::scope(|scope| {
+            let st = StateGuard::new(f.tree.lock(), &f.db);
+            let renaming = scope.spawn(|| {
+                f.host
+                    .queue_rename(ino, &uid, &root, f.root, &root, "b.txt", true)
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                queued_name().as_deref(),
+                Some(st.entries[&ino].node.name.as_str()),
+                "the queue and the tree disagree on the name"
+            );
+            drop(st);
+            renaming.join().unwrap().unwrap();
+        });
+        assert_eq!(queued_name().as_deref(), Some("b.txt"));
+        assert_eq!(f.child(f.root, "b.txt"), ino);
+    }
+
+    /// Deleted files are listed, come back where they were, and go for good.
+    #[test]
+    fn the_trash_is_listed_restored_and_emptied() {
+        let f = fixture("trash", FakeDrive::new());
+        f.write_new(f.root, "a.txt", b"one");
+        f.write_new(f.root, "b.txt", b"two");
+        let _workers = f.host.start_drain(2);
+        assert!(f.host.wait_drained(LANDS));
+        f.namespace.unlink(f.root, "a.txt").unwrap();
+        f.namespace.unlink(f.root, "b.txt").unwrap();
+        assert!(f.host.wait_drained(LANDS));
+
+        let trash = f.host.trash();
+        let mut listed = trash.list_trash().unwrap();
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+
+        assert_eq!(trash.restore(&[listed[0].uid.clone()]).unwrap(), 1);
+        assert_eq!(f.on_drive("a.txt"), file(b"one"));
+        assert_eq!(f.on_drive("b.txt"), None);
+        let left = trash.list_trash().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(trash.empty_trash().unwrap(), 1);
+        assert!(trash.list_trash().unwrap().is_empty());
+        assert!(matches!(
+            trash.restore(&[]),
+            Err(error) if error.to_string().contains("no nodes given")
+        ));
+    }
+
+    /// An earlier version is saved beside the file, made current again and
+    /// deleted; the current one cannot be deleted.
+    #[test]
+    fn versions_are_listed_saved_restored_and_deleted() {
+        let drive = FakeDrive::new();
+        let uid = drive.device().write("a.txt", b"first");
+        drive.device().write("a.txt", b"second");
+        let f = fixture("versions", drive);
+        let node = f
+            ._rt
+            .block_on(DriveApi::enumerate_nodes(
+                &*f.host.0.drive,
+                std::slice::from_ref(&uid),
+            ))
+            .unwrap()
+            .remove(0);
+        StateGuard::new(f.tree.lock(), &f.db).intern(f.root, node);
+
+        let versions = f.host.revisions();
+        let listed = versions.list(&uid).unwrap();
+        assert_eq!(listed.len(), 2);
+        let (now, old) = match listed[0].is_active {
+            true => (&listed[0], &listed[1]),
+            false => (&listed[1], &listed[0]),
+        };
+        assert!(versions.delete(&uid, &now.id, "a.txt").is_err());
+
+        let copy = f._dir.0.join("old.txt");
+        assert_eq!(versions.save_as(&uid, &old.id, "a.txt", &copy).unwrap(), 5);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"first");
+        assert!(versions.save_as(&uid, &old.id, "a.txt", &copy).is_err());
+
+        versions.restore(&uid, &old.id, "a.txt").unwrap();
+        assert_eq!(f.on_drive("a.txt"), file(b"first"));
+        assert_eq!(versions.list(&uid).unwrap().len(), 3);
+        versions.delete(&uid, &now.id, "a.txt").unwrap();
+        assert_eq!(versions.list(&uid).unwrap().len(), 2);
+    }
+
+    /// A create landed and is being adopted while its file is renamed. The
+    /// adoption asked for a queued rename before there was one, and then for
+    /// the name in the tree, which waited for the rename and was the new one.
+    /// The rename landed while Drive answered with the old name, so nothing
+    /// showed that it had been made, and the old name was put back (B364).
+    #[test]
+    fn a_rename_made_as_a_create_is_adopted_keeps_its_name() {
+        let drive = FakeDrive::new();
+        let uid = drive.device().write("d", b"made");
+        let f = fixture("rename-as-adopted", drive);
+        let node = f
+            ._rt
+            .block_on(DriveApi::get_node(&f.client, &uid))
+            .unwrap()
+            .expect("the file exists");
+        let root = f.drive.root();
+        let answer = f.client.hold_answer_to_next_read(&uid);
+        std::thread::scope(|scope| {
+            let mut st = StateGuard::new(f.tree.lock(), &f.db);
+            let ino = st.intern(f.root, node);
+            st.children.entry(f.root).or_default().push(ino);
+            let adopting = scope.spawn(|| {
+                f.host
+                    .drain()
+                    .adopt_real_uid(&uid, &uid, |_| {})
+                    .map_err(|e| e.to_string())
+            });
+            // What it asks before it needs the tree, it has asked by now.
+            std::thread::sleep(Duration::from_millis(300));
+            // `Drain::queue_rename_authorized`, which queues the rename and
+            // moves the node under one guard.
+            let op = PendingOp {
+                id: 0,
+                kind: OP_RENAME.to_string(),
+                uid: uid.to_string(),
+                parent_uid: Some(root.to_string()),
+                name: Some("b.txt".to_string()),
+                blob_path: None,
+                meta_json: None,
+                created_at: 1,
+                attempts: 0,
+                last_error: None,
+                next_attempt_at: 0,
+            };
+            f.db.enqueue_op(&op).unwrap();
+            st.rename_in_place(ino, f.root, &root, "b.txt");
+            drop(st);
+            let deadline = std::time::Instant::now() + LANDS;
+            while !answer.reached() {
+                assert!(std::time::Instant::now() < deadline, "no read-back");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The rename lands before the answer does.
+            f.drive.device().rename("d", "b.txt");
+            for op in f.db.pending_ops().unwrap() {
+                f.db.delete_op(op.id).unwrap();
+            }
+            drop(answer);
+            adopting.join().unwrap().unwrap();
+            assert_eq!(f.child(f.root, "b.txt"), ino);
+        });
+        let row = f.db.node_by_uid(&uid.to_string()).unwrap().unwrap();
+        assert_eq!(row.name, "b.txt", "the name a listing would find");
     }
 }

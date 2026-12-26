@@ -110,6 +110,9 @@ fn event_serializes_shared_publication(event: &DriveEvent, own_volume: &VolumeId
 /// read-side twin of `docs/BUGS.md` B74. [`Core::for_each_mount`] sends what
 /// the kernel needs to hear to every session.
 fn apply_event(core: &Core, event: &DriveEvent, dirty: &mut DirtyParents) -> pdfs_core::Result<()> {
+    if let DriveEvent::ExternalInvitationsConvertible { node_uids, .. } = event {
+        return account::remember_convertible(&core.db, node_uids);
+    }
     let foreign_delete = is_foreign_node_delete(event, &core.primary_root_uid.volume_id);
     let serializes_shared_publication =
         event_serializes_shared_publication(event, &core.primary_root_uid.volume_id);
@@ -198,18 +201,21 @@ fn apply_event(core: &Core, event: &DriveEvent, dirty: &mut DirtyParents) -> pdf
             // Changes went by unseen, kept files among them (B282).
             core.recheck_all_pins();
             apply_result = apply_result.and(core.db.clear_state(SHARED_WITH_ME_SYNCED_MS));
-            core.for_each_mount(|st, notify| {
-                let dirs: Vec<u64> = st.children.keys().copied().collect();
-                for &ino in &dirs {
-                    st.invalidate_listing(ino);
-                    notify.inval_inode(ino);
-                }
-            });
+            drop_all_listings(core);
         }
         // Moves only the cursor, which the caller stores.
         None => {}
     }
     apply_result
+}
+
+/// Drop every folder's listing in every mount, so each is read again: changes
+/// went by that no event will name.
+fn drop_all_listings(core: &Core) {
+    core.for_each_mount(|st, notify| {
+        let dirs = st.invalidate_all_listings();
+        notify.extend_inodes(&dirs);
+    });
 }
 
 /// Apply a node that changed on Drive, or went to its trash, to the caches and
@@ -437,6 +443,8 @@ pub(super) async fn run_event_sync(
                     let Some(head) = head else {
                         break;
                     };
+                    // Nor can a folder listed before it (B362).
+                    drop_all_listings(&core);
                     if let Err(e) = changes.adopt(head) {
                         warn!(error = %e, ?delay, "persist seed cursor failed; retrying");
                         tokio::time::sleep(delay).await;
@@ -461,8 +469,9 @@ pub(super) async fn run_event_sync(
     }
     info!(cursor = ?changes.cursor(), "event sync started");
 
+    let mut access_lost = false;
     loop {
-        core.next_poll(POLL_INTERVAL).await;
+        core.next_poll(poll_interval(access_lost)).await;
         let events = match link::bounded(changes.poll()).await {
             Ok(events) => events,
             Err(e) if core.lost_link(&e, "poll events") => continue,
@@ -471,6 +480,14 @@ pub(super) async fn run_event_sync(
                 continue;
             }
         };
+        if closed_scope(&events) {
+            if std::mem::replace(&mut access_lost, true) {
+                continue;
+            }
+            error!("Drive closed the event feed of My files to this account");
+        } else {
+            access_lost = false;
+        }
         if events.is_empty() {
             core.sync
                 .events_read_at
@@ -498,9 +515,8 @@ pub(super) async fn run_event_sync(
                 whole = false;
                 break;
             }
-            // Advance only after this exact event is durably acknowledged. If a
-            // later event fails, polling resumes from here and replays nothing
-            // that was not already made visible locally.
+            // Advance only once this exact event is applied. If a later event
+            // fails, polling resumes from here.
             if let Err(e) = changes.acknowledge(event, apply_event(&core, event, &mut dirty)) {
                 warn!(error = %e, "event application or acknowledgment failed; retaining prior cursor for retry");
                 whole = false;
@@ -513,6 +529,12 @@ pub(super) async fn run_event_sync(
         }
         for &id in &dirty.synced {
             let _ = core.sync.tx.send(crate::sync::SyncMsg::Reconcile(id));
+        }
+        // Only now that the listings above are dropped in the database too: a
+        // stop before that has to be offered these events again (B361). One
+        // that could not be dropped there is made up for first (B57).
+        if let Err(e) = db.repair_lost_tree_writes().and_then(|()| changes.save()) {
+            warn!(error = %e, "storing the event cursor failed; retrying after the next batch");
         }
         if whole {
             core.sync
@@ -557,7 +579,17 @@ pub(super) async fn run_photos_event_sync(core: Core) {
         }
     };
     info!("photo event sync started");
+    if let Err(error) = core.db.photos_retry_unnamed() {
+        warn!(%error, "marking the photos without metadata failed");
+    }
+    let adopting = core.photos();
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = adopting.adopt_gallery_locations() {
+            debug!(%error, "Proton Gallery's photo locations were not taken over");
+        }
+    });
 
+    let mut access_lost = false;
     loop {
         let events = match link::bounded(photos.enumerate_events(&scope, cursor.as_ref())).await {
             Ok(events) => events,
@@ -569,9 +601,33 @@ pub(super) async fn run_photos_event_sync(core: Core) {
                 continue;
             }
         };
+        if closed_scope(&events) {
+            if std::mem::replace(&mut access_lost, true) {
+                core.next_poll(poll_interval(true)).await;
+                continue;
+            }
+            warn!("Drive closed the event feed of the photos volume to this account");
+        } else {
+            access_lost = false;
+        }
         if let Some(head) = events.last().map(|event| event.id().clone()) {
             if let Err(error) = invalidate_photo_events(&core, &events).await {
                 warn!(%error, "invalidating photo event metadata failed");
+                core.next_poll(POLL_INTERVAL).await;
+                continue;
+            }
+            let convertible: Vec<NodeUid> = events
+                .iter()
+                .filter_map(|event| match event {
+                    DriveEvent::ExternalInvitationsConvertible { node_uids, .. } => {
+                        Some(node_uids.clone())
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            if let Err(error) = account::remember_convertible(&core.db, &convertible) {
+                warn!(%error, "noting registered invitees failed");
                 core.next_poll(POLL_INTERVAL).await;
                 continue;
             }
@@ -596,9 +652,26 @@ pub(super) async fn run_photos_event_sync(core: Core) {
             }
         }
         if core.db.photos_need_work().unwrap_or(true) {
-            core.photos().spawn_timeline_refresh();
+            core.photos().spawn_timeline_refresh_when_due();
+        } else {
+            core.photos().spawn_location_reads_when_due();
         }
-        core.next_poll(POLL_INTERVAL).await;
+        core.next_poll(poll_interval(access_lost)).await;
+    }
+}
+
+/// Whether Drive closed the feed to us. Every later poll answers the same.
+fn closed_scope(events: &[DriveEvent]) -> bool {
+    matches!(events.last(), Some(DriveEvent::ScopeAccessLost { .. }))
+}
+
+/// How long to wait for the next poll of a feed. One that is closed is asked
+/// now and then only: it was applied once, and may open again.
+fn poll_interval(access_lost: bool) -> Duration {
+    if access_lost {
+        Duration::from_secs(60 * 60)
+    } else {
+        POLL_INTERVAL
     }
 }
 
@@ -671,7 +744,9 @@ fn classify_photo_events(
             DriveEvent::ContinuityLost { .. } | DriveEvent::ScopeAccessLost { .. } => {
                 plan.full = true;
             }
-            DriveEvent::CursorAdvanced { .. } | DriveEvent::SharedWithMeUpdated { .. } => {}
+            DriveEvent::CursorAdvanced { .. }
+            | DriveEvent::SharedWithMeUpdated { .. }
+            | DriveEvent::ExternalInvitationsConvertible { .. } => {}
         }
     }
     plan.gone.reverse();
@@ -971,7 +1046,7 @@ mod tests {
 
     #[test]
     fn foreign_delete_tombstones_subtree_and_advances_cursor_after_success() {
-        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let db = Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap());
         let root = folder("own", "root", None, "My Files");
         let deleted = folder(
             "foreign",
@@ -1010,10 +1085,9 @@ mod tests {
         let denied = Cell::new(false);
 
         let applied = apply_foreign_delete(&db, &deleted.uid, |_| denied.set(true));
-        let acknowledged = pdfs_vfs::changes::acknowledge(&db, &event, applied).unwrap();
+        acknowledge(&db, &event, applied).unwrap();
 
         assert!(denied.get());
-        assert_eq!(acknowledged.as_str(), "foreign-delete-success");
         assert_eq!(
             db.get_event_cursor().unwrap().as_deref(),
             Some("foreign-delete-success")
@@ -1026,9 +1100,24 @@ mod tests {
         assert_eq!(db.share_access(&deleted.uid).unwrap(), Some(Access::Viewer));
     }
 
+    /// Acknowledge and store `event` the way `run_event_sync` does.
+    fn acknowledge(
+        db: &Arc<Db>,
+        event: &DriveEvent,
+        applied: pdfs_core::Result<()>,
+    ) -> pdfs_core::Result<()> {
+        use pdfs_drive::sim::fake_drive::{FakeDrive, Faults, VOLUME};
+        let client = Arc::new(FakeDrive::new().client(1, Faults::none()));
+        let scope = DriveEventScopeId::new(VolumeId::from(VOLUME));
+        let mut changes = Changes::open(client, db.clone(), scope)?;
+        let acknowledged = changes.acknowledge(event, applied);
+        changes.save()?;
+        acknowledged
+    }
+
     #[test]
     fn foreign_delete_db_failure_denies_memory_and_retains_prior_cursor() {
-        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let db = Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap());
         let root = folder("own", "root", None, "My Files");
         let deleted = folder(
             "foreign",
@@ -1070,7 +1159,7 @@ mod tests {
             denied.get(),
             "resident state must fail closed on DB failure"
         );
-        assert!(pdfs_vfs::changes::acknowledge(&db, &event, applied).is_err());
+        assert!(acknowledge(&db, &event, applied).is_err());
         assert_eq!(
             db.get_event_cursor().unwrap().as_deref(),
             Some("prior-event")
@@ -1091,7 +1180,7 @@ mod tests {
 
     #[test]
     fn deleted_share_downgrade_failure_denies_memory_and_retains_cursor() {
-        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let db = Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap());
         let root = uid("shared");
         db.set_share_access(&root, Access::Editor).unwrap();
         db.with_conn(|conn| {
@@ -1115,7 +1204,7 @@ mod tests {
         });
         assert!(applied.is_err());
         assert!(denied.get(), "resident state must fail closed immediately");
-        assert!(pdfs_vfs::changes::acknowledge(&db, &event, applied).is_err());
+        assert!(acknowledge(&db, &event, applied).is_err());
         assert!(
             db.get_event_cursor().unwrap().is_none(),
             "failed downgrade must leave the event unacknowledged"
@@ -1124,7 +1213,7 @@ mod tests {
 
     #[test]
     fn deleted_resident_root_without_share_row_is_denied_and_tombstoned() {
-        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let db = Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap());
         let root = uid("resident-without-row");
         assert!(db.share_access(&root).unwrap().is_none());
         let resident = std::cell::RefCell::new(std::collections::HashMap::from([(
@@ -1145,8 +1234,7 @@ mod tests {
         assert_eq!(resident.borrow().get(&root), Some(&Access::Viewer));
         assert_eq!(db.share_access(&root).unwrap(), Some(Access::Viewer));
 
-        let acknowledged = pdfs_vfs::changes::acknowledge(&db, &event, applied).unwrap();
-        assert_eq!(acknowledged.as_str(), "event-missing-row");
+        acknowledge(&db, &event, applied).unwrap();
         assert_eq!(
             db.get_event_cursor().unwrap().as_deref(),
             Some("event-missing-row")
@@ -1155,7 +1243,7 @@ mod tests {
 
     #[test]
     fn continuity_downgrade_failure_denies_memory_and_retains_cursor() {
-        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let db = Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap());
         let root = uid("shared");
         db.set_share_access(&root, Access::Editor).unwrap();
         db.with_conn(|conn| {
@@ -1180,7 +1268,7 @@ mod tests {
             denied_all.get(),
             "all resident shared roots must fail closed immediately"
         );
-        assert!(pdfs_vfs::changes::acknowledge(&db, &event, applied).is_err());
+        assert!(acknowledge(&db, &event, applied).is_err());
         assert!(db.get_event_cursor().unwrap().is_none());
     }
 

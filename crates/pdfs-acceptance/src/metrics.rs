@@ -147,16 +147,17 @@ impl Budgets {
         let mut over = Vec::new();
         let calls = metrics.get("drive_calls").and_then(Value::as_object);
         for (call, limit) in &budget.max_calls {
-            let made = if call == "*" {
-                metrics
-                    .get("drive_call_total")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            } else {
+            let total = |key: &str| metrics.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let of_kind = |key: &str| {
                 calls
                     .and_then(|c| c.get(call))
-                    .and_then(|c| c["count"].as_u64())
+                    .and_then(|c| c[key].as_u64())
                     .unwrap_or(0)
+            };
+            let (made, failed) = if call == "*" {
+                (total("drive_call_total"), total("drive_call_errors"))
+            } else {
+                (of_kind("count"), of_kind("errors"))
             };
             if made > *limit {
                 let what = if call == "*" {
@@ -164,7 +165,13 @@ impl Budgets {
                 } else {
                     format!("{call} calls")
                 };
-                over.push(format!("{made} {what}, budget {limit}"));
+                // A call that never reached Drive is made again and counts
+                // twice, so a dropped connection shows here as well.
+                let failed = match failed {
+                    0 => String::new(),
+                    n => format!(" ({n} failed)"),
+                };
+                over.push(format!("{made} {what}{failed}, budget {limit}"));
             }
         }
         if let Some(limit) = budget.max_errors {
@@ -206,8 +213,11 @@ pub fn compare_with_baseline(
     ratio: f64,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    for run in current {
-        let Some(old) = baseline.runs.iter().find(|r| r.key == run.key) else {
+    for (at, run) in current.iter().enumerate() {
+        // Several runs can share a key, one for each pair of locations things
+        // are moved between. They come in the same order every time.
+        let nth = current[..at].iter().filter(|r| r.key == run.key).count();
+        let Some(old) = baseline.runs.iter().filter(|r| r.key == run.key).nth(nth) else {
             continue;
         };
         for result in run.results.iter().filter(|r| r.status == Status::Pass) {
@@ -288,7 +298,7 @@ mod tests {
         assert_eq!(
             over,
             [
-                "11 Drive calls, budget 10",
+                "11 Drive calls (1 failed), budget 10",
                 "3 upload calls, budget 2",
                 "1 failed Drive calls, budget 0"
             ]
@@ -312,6 +322,18 @@ mod tests {
             metrics: BTreeMap::from([("cpu_ms".into(), json!(cpu))]),
         });
         run
+    }
+
+    #[test]
+    fn runs_that_share_a_key_are_compared_in_order() {
+        let runs = || vec![report_with(2.0, 0), report_with(20.0, 0)];
+        let baseline = Report {
+            suite: BTreeMap::new(),
+            runs: runs(),
+        };
+        assert!(compare_with_baseline(&baseline, &runs(), 1.5).is_empty());
+        let slower = [report_with(2.0, 0), report_with(40.0, 0)];
+        assert_eq!(compare_with_baseline(&baseline, &slower, 1.5).len(), 1);
     }
 
     #[test]

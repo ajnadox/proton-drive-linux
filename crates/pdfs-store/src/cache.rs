@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -394,6 +394,98 @@ impl std::error::Error for PreserveWriteError {
     }
 }
 
+/// Files whose block geometry stays in memory. A table takes 16 bytes a block,
+/// about 160 KB for a 40 GB file.
+const MAX_KNOWN_GEOMETRIES: usize = 64;
+
+/// A block geometry in memory, with the revision it belongs to.
+struct KnownGeometry {
+    mtime: i64,
+    size: u64,
+    geometry: Arc<BlockGeometry>,
+}
+
+/// Whole-file copies whose descriptor stays open between reads.
+const MAX_OPEN_COPIES: usize = 32;
+
+/// A cached whole-file copy that passed [`ContentCache::valid_blob`], kept open.
+struct OpenCopy {
+    mtime: i64,
+    size: u64,
+    file: Arc<std::fs::File>,
+    /// [`OpenCopies::reads`] at the last read, for eviction.
+    last_read: u64,
+}
+
+/// The copies kept open, by cache key.
+///
+/// The kernel reads a file in pieces of 128 KiB, and each used to read and
+/// parse the copy's `.meta` and open the copy again.
+#[derive(Default)]
+struct OpenCopies {
+    copies: HashMap<String, OpenCopy>,
+    /// Counts reads, as a clock for eviction.
+    reads: u64,
+    /// Raised whenever a copy is replaced or removed. A read that checked a
+    /// copy before that must not keep it open after.
+    drops: u64,
+}
+
+impl OpenCopies {
+    fn get(&mut self, key: &str, mtime: i64, size: u64) -> Option<Arc<std::fs::File>> {
+        self.reads += 1;
+        let copy = self.copies.get_mut(key)?;
+        if (copy.mtime, copy.size) != (mtime, size) {
+            return None;
+        }
+        copy.last_read = self.reads;
+        Some(copy.file.clone())
+    }
+
+    /// Keep `file` open, unless a copy was dropped since `drops` was read.
+    fn keep(&mut self, key: &str, mtime: i64, size: u64, file: Arc<std::fs::File>, drops: u64) {
+        if self.drops != drops {
+            return;
+        }
+        if self.copies.len() >= MAX_OPEN_COPIES
+            && !self.copies.contains_key(key)
+            && let Some(oldest) = self
+                .copies
+                .iter()
+                .min_by_key(|(_, copy)| copy.last_read)
+                .map(|(key, _)| key.clone())
+        {
+            self.copies.remove(&oldest);
+        }
+        self.copies.insert(
+            key.to_string(),
+            OpenCopy {
+                mtime,
+                size,
+                file,
+                last_read: self.reads,
+            },
+        );
+    }
+}
+
+/// Fill `buf` from `file` at `offset`. Many readers share one descriptor, so
+/// on Unix this does not move its cursor. Elsewhere the descriptor is not
+/// shared, see [`ContentCache::open_copy`].
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Seek as _, SeekFrom};
+        let mut file = file;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
+    }
+}
+
 /// Content cache rooted at a directory, with a sibling pin-registry file.
 pub struct ContentCache {
     /// Directory holding `<key>` blobs and `<key>.meta` tags.
@@ -468,6 +560,34 @@ pub struct ContentCache {
     /// path that parks a still-authoritative scratch file), both of which set
     /// this; a scan that finds nothing actionable clears it.
     recovery_pending: AtomicBool,
+    /// The block geometry of files read lately, so a read does not parse its
+    /// sidecar again. See [`block_geometry`](Self::block_geometry).
+    geometries: Mutex<HashMap<NodeUid, KnownGeometry>>,
+    /// Whole-file copies read lately. Whatever replaces or removes a copy on
+    /// disk calls [`forget_open_copy`](Self::forget_open_copy) afterwards, which
+    /// also gives its disk space back.
+    open_copies: Mutex<OpenCopies>,
+    /// Held while a stored file and its meta tag are put in place, so that two
+    /// stores of one node cannot leave the content of one under the tag of the
+    /// other. See [`publish`](Self::publish).
+    publishing: Mutex<()>,
+    /// Numbers the temp files of stores, which can run at once for one node.
+    temp_seq: AtomicU64,
+}
+
+/// The extension of a staged write that is still being copied.
+const PARTIAL_EXT: &str = "partial";
+
+/// Which of two staged writes was staged later, from the names
+/// [`ContentCache::stage_write`] gives them. `None` for a file named otherwise.
+pub fn staged_after(blob: &Path, other: &Path) -> Option<bool> {
+    let stamp = |path: &Path| {
+        let mut parts = path.file_name()?.to_str()?.rsplitn(3, '-');
+        let n: u64 = parts.next()?.parse().ok()?;
+        let millis: i64 = parts.next()?.parse().ok()?;
+        parts.next().map(|_| (millis, n))
+    };
+    Some(stamp(blob)? > stamp(other)?)
 }
 
 impl ContentCache {
@@ -531,6 +651,9 @@ impl ContentCache {
         // Staging, by contrast, is deliberately preserved across runs.
         let staging_dir = content_dir.join("staging");
         std::fs::create_dir_all(&staging_dir)?;
+        for dir in [&scratch_dir, &staging_dir] {
+            Self::discard_unfinished(dir);
+        }
         if let Some(parent) = pins_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -549,6 +672,10 @@ impl ContentCache {
             thumb_bytes: AtomicU64::new(0),
             db,
             touches: Mutex::new(HashMap::new()),
+            geometries: Mutex::new(HashMap::new()),
+            open_copies: Mutex::new(OpenCopies::default()),
+            publishing: Mutex::new(()),
+            temp_seq: AtomicU64::new(0),
             // The rescue above has already run, so start by looking once.
             recovery_pending: AtomicBool::new(true),
         };
@@ -710,20 +837,53 @@ impl ContentCache {
         offset: u64,
         len: u64,
     ) -> Option<Vec<u8>> {
-        let blob = self.valid_blob(uid, mtime, size)?;
+        let key = Self::key(uid);
+        let file = self.open_copy(&key, uid, mtime, size)?;
         // Record the access for LRU in the cache index. Best effort — a failed
         // update only makes eviction order slightly less accurate.
-        self.touch(Self::key(uid));
-        let mut f = std::fs::File::open(&blob).ok()?;
+        self.touch(key);
         if offset >= size {
             return Some(Vec::new());
         }
         let end = offset.saturating_add(len).min(size);
         let want = (end - offset) as usize;
-        f.seek(SeekFrom::Start(offset)).ok()?;
         let mut buf = vec![0u8; want];
-        f.read_exact(&mut buf).ok()?;
+        read_exact_at(&file, &mut buf, offset).ok()?;
         Some(buf)
+    }
+
+    /// The validated copy of `uid`, open for reading. Stays open for the next
+    /// read, except on Windows, where an open file cannot be replaced.
+    fn open_copy(
+        &self,
+        key: &str,
+        uid: &NodeUid,
+        mtime: i64,
+        size: u64,
+    ) -> Option<Arc<std::fs::File>> {
+        let drops = {
+            let mut open = self.open_copies.lock();
+            if let Some(file) = open.get(key, mtime, size) {
+                return Some(file);
+            }
+            open.drops
+        };
+        let blob = self.valid_blob(uid, mtime, size)?;
+        let file = Arc::new(std::fs::File::open(blob).ok()?);
+        if cfg!(unix) {
+            self.open_copies
+                .lock()
+                .keep(key, mtime, size, file.clone(), drops);
+        }
+        Some(file)
+    }
+
+    /// Close the copy kept open under `key`. Called after the copy on disk was
+    /// replaced or removed.
+    fn forget_open_copy(&self, key: &str) {
+        let mut open = self.open_copies.lock();
+        open.drops += 1;
+        open.copies.remove(key);
     }
 
     /// Write the whole content of `uid` at `(mtime, size)` to `dst` from the
@@ -752,7 +912,7 @@ impl ContentCache {
         }
         let geometry = self
             .block_geometry(uid, mtime, size)
-            .unwrap_or_else(|| BlockGeometry::uniform(size));
+            .unwrap_or_else(|| Arc::new(BlockGeometry::uniform(size)));
         if geometry.size() != size {
             return false;
         }
@@ -780,25 +940,50 @@ impl ContentCache {
         written.is_some()
     }
 
+    /// A temp file for the next store of the cache file `blob`. Each store has
+    /// its own: under one name, two at once for the same node took each other's
+    /// file away, or put it in place half written (`docs/BUGS.md` B383).
+    fn temp_for(&self, blob: &Path) -> TempFile {
+        let mut name = blob.file_name().unwrap_or_default().to_os_string();
+        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+        name.push(format!(".{seq}.tmp"));
+        TempFile(blob.with_file_name(name))
+    }
+
+    /// Put the finished `tmp` in place as `blob`, tagged by `tag` in
+    /// `tag_path`. The tag of another revision goes first and the new one is
+    /// written last, so a crash in between leaves content without a tag, which
+    /// is fetched again. Under the old tag, new content of the same size was
+    /// served as the old revision.
+    fn publish(&self, tmp: TempFile, blob: &Path, tag_path: &Path, tag: &[u8]) -> Result<()> {
+        let _turn = self.publishing.lock();
+        if std::fs::read(tag_path).is_ok_and(|old| old != tag)
+            && let Err(e) = std::fs::remove_file(tag_path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+        std::fs::rename(&tmp.0, blob)?;
+        std::fs::write(tag_path, tag)?;
+        Ok(())
+    }
+
     /// Store `bytes` as the cached content for `uid`, tagged with `(mtime,
     /// size)`. The blob is written to a temp file then renamed so a concurrent
     /// reader never sees a partial blob; the meta tag is written last so a
     /// crash mid-store fails validation rather than serving truncated data.
     pub fn store(&self, uid: &NodeUid, mtime: i64, size: u64, bytes: &[u8]) -> Result<()> {
         let blob = self.blob_path(uid);
-        // `with_extension` is safe *here* only because a blob path is a bare
-        // 64-char hex key with no `.`, so this appends rather than replaces.
-        // `store_thumbnail` cannot use the same idiom — see the note there.
-        let tmp = blob.with_extension("tmp");
+        let tmp = self.temp_for(&blob);
         {
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut f = std::fs::File::create(&tmp.0)?;
             use std::io::Write;
             f.write_all(bytes)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, &blob)?;
         let meta = serde_json::to_vec(&Meta { mtime, size })?;
-        std::fs::write(self.meta_path(uid), meta)?;
+        self.publish(tmp, &blob, &self.meta_path(uid), &meta)?;
+        self.forget_open_copy(&Self::key(uid));
         // Register the blob in the LRU index before enforcing the budget so the
         // newest entry is weighed (and ordered most-recent) like any other.
         self.db
@@ -822,20 +1007,17 @@ impl ContentCache {
     /// case, which is what this exists for) is fine and leaves the blob intact.
     pub fn store_file(&self, uid: &NodeUid, mtime: i64, size: u64, src: &Path) -> Result<()> {
         let blob = self.blob_path(uid);
-        let tmp = blob.with_extension("tmp");
+        let tmp = self.temp_for(&blob);
         // A stale tmp from an interrupted run would fail the link with EEXIST.
-        let _ = std::fs::remove_file(&tmp);
-        if std::fs::hard_link(src, &tmp).is_err() {
-            std::fs::copy(src, &tmp)?;
+        let _ = std::fs::remove_file(&tmp.0);
+        if std::fs::hard_link(src, &tmp.0).is_err() {
+            std::fs::copy(src, &tmp.0)?;
         }
-        let _ = sync_file(&tmp);
-        let bytes = std::fs::metadata(&tmp)?.len();
-        std::fs::rename(&tmp, &blob)?;
-        // Linked from the blob already cached, the temp name was a second name
-        // of it, and the rename did nothing (`docs/BUGS.md` B187).
-        let _ = std::fs::remove_file(&tmp);
+        let _ = sync_file(&tmp.0);
+        let bytes = std::fs::metadata(&tmp.0)?.len();
         let meta = serde_json::to_vec(&Meta { mtime, size })?;
-        std::fs::write(self.meta_path(uid), meta)?;
+        self.publish(tmp, &blob, &self.meta_path(uid), &meta)?;
+        self.forget_open_copy(&Self::key(uid));
         self.db
             .cache_touch(&Self::key(uid), KIND_BLOB, bytes, now_millis())?;
         self.blob_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -867,7 +1049,20 @@ impl ContentCache {
     ///
     /// Callers fall back to [`BlockGeometry::uniform`], which is what every
     /// read did unconditionally before `docs/BUGS.md` B85.
-    pub fn block_geometry(&self, uid: &NodeUid, mtime: i64, size: u64) -> Option<BlockGeometry> {
+    pub fn block_geometry(
+        &self,
+        uid: &NodeUid,
+        mtime: i64,
+        size: u64,
+    ) -> Option<Arc<BlockGeometry>> {
+        // Held until the table is remembered: one stored in between would be
+        // replaced in memory by the one read before it.
+        let mut geometries = self.geometries.lock();
+        if let Some(known) = geometries.get(uid)
+            && (known.mtime, known.size) == (mtime, size)
+        {
+            return Some(known.geometry.clone());
+        }
         let meta: GeometryMeta =
             serde_json::from_slice(&std::fs::read(self.geometry_meta(uid)).ok()?).ok()?;
         if meta.mtime != mtime || meta.size != size {
@@ -878,7 +1073,35 @@ impl ContentCache {
         // file than the one being read; planning on it would place every block
         // after the discrepancy wrongly. Refusing it costs a fallback to the
         // uniform assumption, which is where B84's repair path takes over.
-        (geometry.size() == size).then_some(geometry)
+        (geometry.size() == size)
+            .then(|| Self::remember_geometry(&mut geometries, uid, mtime, size, geometry))
+    }
+
+    /// Keep `geometry` in memory. A read plans on it, and the kernel reads a
+    /// 4 MiB block in some 32 pieces: parsing the sidecar for each cost a file
+    /// read and a JSON list as long as the file has blocks.
+    fn remember_geometry(
+        known: &mut HashMap<NodeUid, KnownGeometry>,
+        uid: &NodeUid,
+        mtime: i64,
+        size: u64,
+        geometry: BlockGeometry,
+    ) -> Arc<BlockGeometry> {
+        let geometry = Arc::new(geometry);
+        if known.len() >= MAX_KNOWN_GEOMETRIES && !known.contains_key(uid) {
+            // Only files being read matter, and one that is costs a small file
+            // read to learn again.
+            known.clear();
+        }
+        known.insert(
+            uid.clone(),
+            KnownGeometry {
+                mtime,
+                size,
+                geometry: geometry.clone(),
+            },
+        );
+        geometry
     }
 
     /// Record the block geometry `sizes` for this revision of `uid`.
@@ -888,11 +1111,22 @@ impl ContentCache {
     /// correctness. Not counted against the block budget — it is tens of bytes
     /// per file and is what keeps the blocks that *are* counted addressable.
     pub fn store_block_geometry(&self, uid: &NodeUid, mtime: i64, size: u64, sizes: &[u64]) {
+        // Called for every block fetched, and the answer rarely changes.
+        let geometry = BlockGeometry::from_sizes(sizes);
+        if self
+            .block_geometry(uid, mtime, size)
+            .is_some_and(|known| *known == geometry)
+        {
+            return;
+        }
         let meta = GeometryMeta {
             mtime,
             size,
             sizes: sizes.to_vec(),
         };
+        // The next read takes the new table from the file and checks its size.
+        let mut geometries = self.geometries.lock();
+        geometries.remove(uid);
         if let Ok(bytes) = serde_json::to_vec(&meta) {
             let _ = std::fs::write(self.geometry_meta(uid), bytes);
         }
@@ -986,11 +1220,9 @@ impl ContentCache {
     ) -> Result<()> {
         let idx = span.idx;
         let blob = self.block_blob(uid, idx);
-        let tmp = self
-            .block_dir
-            .join(format!("{}.b{idx}.tmp", Self::key(uid)));
+        let tmp = self.temp_for(&blob);
         {
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut f = std::fs::File::create(&tmp.0)?;
             use std::io::Write;
             f.write_all(bytes)?;
             // Deliberately not fsynced. This runs inline on the thread a kernel
@@ -998,15 +1230,12 @@ impl ContentCache {
             // crash can do is leave a short blob, which `cached_block` rejects
             // on length and refetches.
         }
-        std::fs::rename(&tmp, &blob)?;
-        std::fs::write(
-            self.block_meta(uid, idx),
-            serde_json::to_vec(&BlockMeta {
-                mtime,
-                size,
-                start: Some(span.start),
-            })?,
-        )?;
+        let meta = serde_json::to_vec(&BlockMeta {
+            mtime,
+            size,
+            start: Some(span.start),
+        })?;
+        self.publish(tmp, &blob, &self.block_meta(uid, idx), &meta)?;
         self.db.cache_touch(
             &self.block_key(uid, idx),
             KIND_BLOCK,
@@ -1156,6 +1385,9 @@ impl ContentCache {
                     continue;
                 }
                 let _ = std::fs::remove_file(dir.join(format!("{key}.meta")));
+                if kind == KIND_BLOB {
+                    self.forget_open_copy(&key);
+                }
                 if self.db.cache_remove(&key).is_err() {
                     skipped += 1;
                     continue;
@@ -1276,7 +1508,7 @@ impl ContentCache {
     }
 
     /// Record that the write buffered in `scratch` is durable, so a crash before
-    /// `close(2)` does not lose it.
+    /// `close(2)` does not lose it. For a staged blob, describe it anew.
     ///
     /// Called from `fsync(2)`, whose contract is that the bytes survive a crash.
     /// The scratch file itself does survive — it is a real file — but nothing
@@ -1334,6 +1566,17 @@ impl ContentCache {
         for entry in entries.flatten() {
             let blob = entry.path();
             if blob.extension().is_some_and(|e| e == "json") {
+                // Killed between the two moves below, the last open left the
+                // bytes in recovery and the sidecar here.
+                let rescued = blob
+                    .file_name()
+                    .map(|name| recovery_dir.join(name))
+                    .filter(|side| side.with_extension("").exists() && !side.exists());
+                if let Some(side) = rescued
+                    && !blob.with_extension("").exists()
+                {
+                    let _ = std::fs::rename(&blob, side);
+                }
                 continue;
             }
             let side = Self::scratch_sidecar(&blob);
@@ -1385,6 +1628,26 @@ impl ContentCache {
         }
     }
 
+    /// Remove what a daemon killed in the middle of staging a write leaves: a
+    /// copy or a sidecar that was not finished, and a sidecar whose bytes are
+    /// elsewhere.
+    fn discard_unfinished(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|ext| ext.to_str());
+            let is_side_tmp = path.to_string_lossy().ends_with(".json.tmp");
+            if ext == Some(PARTIAL_EXT)
+                || is_side_tmp
+                || (ext == Some("json") && !path.with_extension("").exists())
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
     /// Emergency eviction of unpinned blobs when local disk runs out of space (ENOSPC).
     pub fn emergency_evict(&self) {
         let pinned: HashSet<String> = self
@@ -1407,6 +1670,7 @@ impl ContentCache {
             let m = content_dir.join(format!("{key}.meta"));
             let _ = std::fs::remove_file(&p);
             let _ = std::fs::remove_file(&m);
+            self.forget_open_copy(&key);
             let _ = self.db.cache_remove(&key);
             self.blob_bytes.fetch_sub(bytes, Ordering::Relaxed);
             break; // Evict one item at a time until space is freed
@@ -1513,18 +1777,11 @@ impl ContentCache {
         use std::io::Write as _;
 
         let path = path.to_path_buf();
-        let copied = if let Err(e) = std::fs::rename(scratch, &path) {
-            if e.kind() != std::io::ErrorKind::CrossesDevices {
-                return Err(e.into());
-            }
-            std::fs::copy(scratch, &path)?;
-            true
-        } else {
-            false
-        };
-        sync_file(&path)?;
-        // Sidecar last: a staged file without one is still recoverable bytes,
-        // while a sidecar without a file would describe nothing.
+        sync_file(scratch)?;
+        // Sidecar first. A daemon killed in between leaves the bytes in scratch,
+        // under the marker their `fsync` left, and the next one recovers them.
+        // The other way round they were in staging with nothing to say whose
+        // they are (`docs/BUGS.md` B384).
         let side = path.with_extension("json");
         let side_tmp = path.with_extension("json.tmp");
         let mut side_file = std::fs::OpenOptions::new()
@@ -1535,6 +1792,26 @@ impl ContentCache {
         side_file.sync_all()?;
         drop(side_file);
         std::fs::rename(&side_tmp, &side)?;
+        let copied = match std::fs::rename(scratch, &path) {
+            Ok(()) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                // Under the final name only once it is whole.
+                let partial = path.with_extension(PARTIAL_EXT);
+                let copy = std::fs::copy(scratch, &partial)
+                    .and_then(|_| sync_file(&partial))
+                    .and_then(|()| std::fs::rename(&partial, &path));
+                if let Err(e) = copy {
+                    let _ = std::fs::remove_file(&partial);
+                    let _ = std::fs::remove_file(&side);
+                    return Err(e.into());
+                }
+                true
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&side);
+                return Err(e.into());
+            }
+        };
         sync_dir(&self.staging_dir)?;
         if copied {
             std::fs::remove_file(scratch)?;
@@ -1701,6 +1978,7 @@ impl ContentCache {
     pub fn evict(&self, uid: &NodeUid) {
         let _ = std::fs::remove_file(self.blob_path(uid));
         let _ = std::fs::remove_file(self.meta_path(uid));
+        self.forget_open_copy(&Self::key(uid));
         for ttype in [1, 2] {
             let _ = std::fs::remove_file(self.thumb_blob(uid, ttype));
             let _ = std::fs::remove_file(self.thumb_meta(uid, ttype));
@@ -1712,7 +1990,11 @@ impl ContentCache {
         // here because eviction targets one uid's files by name prefix, not by
         // LRU order; the index rows are removed in one shot by
         // `cache_remove_all` below.
-        let _ = std::fs::remove_file(self.geometry_meta(uid));
+        {
+            let mut geometries = self.geometries.lock();
+            geometries.remove(uid);
+            let _ = std::fs::remove_file(self.geometry_meta(uid));
+        }
         let prefix = format!("{}.b", Self::key(uid));
         if let Ok(rd) = std::fs::read_dir(&self.block_dir) {
             for entry in rd.flatten() {
@@ -1810,13 +2092,10 @@ impl ContentCache {
     /// Blob written to a temp file then renamed; the meta tag is written last so
     /// a crash mid-store fails validation rather than serving a torn thumbnail.
     ///
-    /// The temp name carries `ttype`, and must. `Path::with_extension` would
-    /// *replace* the `.t{ttype}` suffix rather than append to it, giving every
-    /// thumbnail type of one node the same staging file — so a type-1 and a
-    /// type-2 store racing (the gallery caches type 1 from a control-socket
-    /// thread while `getxattr` caches type 2 on the FUSE dispatch loop) would
-    /// publish one type's bytes under the other's name. See
-    /// `concurrent_thumbnail_types_do_not_share_a_temp_file`.
+    /// Two stores racing (the gallery caches type 1 from a control-socket
+    /// thread while `getxattr` caches type 2 on the FUSE dispatch loop) must
+    /// not share a temp file, or one type's bytes end up under the other's
+    /// name. See `concurrent_thumbnail_types_do_not_share_a_temp_file`.
     pub fn store_thumbnail(
         &self,
         uid: &NodeUid,
@@ -1825,12 +2104,10 @@ impl ContentCache {
         bytes: &[u8],
     ) -> Result<()> {
         let blob = self.thumb_blob(uid, ttype);
-        let tmp = self
-            .thumb_dir
-            .join(format!("{}.t{ttype}.tmp", Self::key(uid)));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &blob)?;
-        std::fs::write(self.thumb_meta(uid, ttype), serde_json::to_vec(&mtime)?)?;
+        let tmp = self.temp_for(&blob);
+        std::fs::write(&tmp.0, bytes)?;
+        let meta = serde_json::to_vec(&mtime)?;
+        self.publish(tmp, &blob, &self.thumb_meta(uid, ttype), &meta)?;
         self.db.cache_touch(
             &self.thumb_key(uid, ttype),
             KIND_THUMB,
@@ -2032,6 +2309,7 @@ impl ContentCache {
                 }
                 let _ = std::fs::remove_file(self.content_dir.join(&key));
                 let _ = std::fs::remove_file(self.content_dir.join(format!("{key}.meta")));
+                self.forget_open_copy(&key);
                 let _ = self.db.cache_remove(&key);
                 freed = freed.saturating_add(size);
             }
@@ -2053,6 +2331,17 @@ impl ContentCache {
         }
         self.reseed_totals();
         freed
+    }
+}
+
+/// The temp file of one store, removed when the store is over. After a failure
+/// that is the partial file. After a store from the blob already cached it is a
+/// second name of that blob, which the rename left alone (`docs/BUGS.md` B187).
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -2192,6 +2481,66 @@ mod tests {
     /// unlinks the staging name. The cached copy has to survive that, and the
     /// promote has to charge the LRU index like [`ContentCache::store`] does.
     #[test]
+    #[cfg(unix)]
+    fn a_copy_stays_open_until_it_is_replaced_or_removed() {
+        let (c, _dir) = cache();
+        let u = uid("n1");
+        let open = || c.open_copies.lock().copies.len();
+        c.store(&u, 100, 5, b"hello").unwrap();
+        assert_eq!(c.read_range(&u, 100, 5, 0, 5).unwrap(), b"hello");
+        assert_eq!(open(), 1);
+        // Served by the open descriptor: the tag is not read again.
+        std::fs::remove_file(c.meta_path(&u)).unwrap();
+        assert_eq!(c.read_range(&u, 100, 5, 1, 3).unwrap(), b"ell");
+
+        // A new revision, even one of the same size.
+        c.store(&u, 200, 5, b"world").unwrap();
+        assert_eq!(open(), 0);
+        assert!(c.read_range(&u, 100, 5, 0, 5).is_none());
+        assert_eq!(c.read_range(&u, 200, 5, 0, 5).unwrap(), b"world");
+
+        c.evict(&u);
+        assert_eq!(open(), 0);
+        assert!(c.read_range(&u, 200, 5, 0, 5).is_none());
+
+        c.store(&u, 200, 5, b"world").unwrap();
+        c.read_range(&u, 200, 5, 0, 5).unwrap();
+        c.clear_unpinned();
+        assert_eq!(open(), 0);
+        assert!(c.read_range(&u, 200, 5, 0, 5).is_none());
+    }
+
+    #[test]
+    fn a_copy_checked_before_it_was_replaced_is_not_kept_open() {
+        let (c, dir) = cache();
+        let path = dir.path().join("old");
+        std::fs::write(&path, b"old").unwrap();
+        let file = || Arc::new(std::fs::File::open(&path).unwrap());
+        let drops = c.open_copies.lock().drops;
+        c.forget_open_copy("k");
+        c.open_copies.lock().keep("k", 1, 3, file(), drops);
+        assert!(c.open_copies.lock().copies.is_empty());
+    }
+
+    #[test]
+    fn the_copy_read_longest_ago_is_closed_first() {
+        let (c, dir) = cache();
+        let path = dir.path().join("copy");
+        std::fs::write(&path, b"abc").unwrap();
+        let file = Arc::new(std::fs::File::open(&path).unwrap());
+        let mut open = c.open_copies.lock();
+        for n in 0..MAX_OPEN_COPIES {
+            assert!(open.get(&n.to_string(), 1, 3).is_none());
+            open.keep(&n.to_string(), 1, 3, file.clone(), 0);
+        }
+        assert!(open.get("0", 1, 3).is_some());
+        open.keep("new", 1, 3, file, 0);
+        assert_eq!(open.copies.len(), MAX_OPEN_COPIES);
+        assert!(open.copies.contains_key("0"));
+        assert!(!open.copies.contains_key("1"));
+    }
+
+    #[test]
     fn store_file_adopts_blob_and_survives_source_unlink() {
         let (c, d) = cache();
         let u = uid("a");
@@ -2229,6 +2578,109 @@ mod tests {
         assert_eq!(c.read_range(&u, 200, 5, 0, 5).unwrap(), b"newer");
     }
 
+    fn has_temp_file(c: &ContentCache) -> bool {
+        std::fs::read_dir(&c.content_dir)
+            .unwrap()
+            .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "tmp"))
+    }
+
+    /// An upload that lands and a pin of the same file each store its content
+    /// at once. Under one temp name one of them failed, and the content of one
+    /// revision could stay under the tag of the other (`docs/BUGS.md` B383).
+    #[test]
+    fn stores_of_one_file_at_once_keep_content_and_tag_together() {
+        let (c, d) = cache();
+        let u = uid("a");
+        let start = std::sync::Barrier::new(2);
+        let revisions = [(100, [b'a'; 4096]), (200, [b'b'; 4096])];
+        for round in 0..200 {
+            std::thread::scope(|threads| {
+                let stores = revisions.each_ref().map(|(mtime, content)| {
+                    let src = d.path().join(format!("src-{mtime}"));
+                    std::fs::write(&src, content).unwrap();
+                    let (c, u, start) = (&c, &u, &start);
+                    threads.spawn(move || {
+                        start.wait();
+                        c.store_file(u, *mtime, 4096, &src)
+                    })
+                });
+                for store in stores {
+                    store.join().unwrap().unwrap();
+                }
+            });
+            let kept: Vec<_> = revisions
+                .iter()
+                .filter_map(|(mtime, content)| {
+                    let read = c.read_range(&u, *mtime, 4096, 0, 4096)?;
+                    Some(read == content)
+                })
+                .collect();
+            assert_eq!(kept, [true], "round {round}: one revision, its own content");
+        }
+        assert!(!has_temp_file(&c));
+    }
+
+    /// A crash between content and tag must not leave the new content under the
+    /// tag of the revision before. A folder in the content's place stops the
+    /// store at that point.
+    #[test]
+    fn the_old_tag_is_gone_before_the_content_is_replaced() {
+        let (c, _d) = cache();
+        let u = uid("a");
+        c.store(&u, 100, 5, b"first").unwrap();
+        let blob = c.blob_path(&u);
+        std::fs::remove_file(&blob).unwrap();
+        std::fs::create_dir(&blob).unwrap();
+
+        assert!(c.store(&u, 100, 5, b"first").is_err());
+        assert!(c.meta_path(&u).exists(), "the same revision keeps its tag");
+        assert!(c.store(&u, 200, 5, b"other").is_err());
+        assert!(!c.meta_path(&u).exists());
+        assert!(!has_temp_file(&c));
+    }
+
+    /// Two stores at once for a block, whose store does not wait for the disk. That makes
+    /// the moment between the content and its tag easy to hit.
+    #[test]
+    fn stores_of_one_block_at_once_keep_content_and_tag_together() {
+        let (c, _d) = cache();
+        let u = uid("a");
+        let span = BlockGeometry::uniform(4096).spans(0, 4096)[0];
+        let revisions = [(100, [b'a'; 4096]), (200, [b'b'; 4096])];
+        let start = std::sync::Barrier::new(3);
+        let done = std::sync::Barrier::new(3);
+        const ROUNDS: usize = 5000;
+        let mixed = std::thread::scope(|threads| {
+            for (mtime, content) in &revisions {
+                let (c, u, start, done) = (&c, &u, &start, &done);
+                threads.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        start.wait();
+                        let _ = c.store_block(u, *mtime, 4096, span, content);
+                        done.wait();
+                    }
+                });
+            }
+            let mut mixed = 0;
+            for _ in 0..ROUNDS {
+                start.wait();
+                done.wait();
+                mixed += revisions
+                    .iter()
+                    .filter_map(|(mtime, content)| {
+                        Some(c.cached_block(&u, *mtime, 4096, span)? != content)
+                    })
+                    .filter(|&wrong| wrong)
+                    .count();
+            }
+            mixed
+        });
+        assert_eq!(
+            mixed, 0,
+            "blocks served under the tag of the other revision"
+        );
+    }
+
     /// A landed create and the revision after it can adopt the same staged
     /// blob. The link to the temp name is then a second name of the cached
     /// blob, and a rename between two names of one file does nothing: the
@@ -2243,7 +2695,7 @@ mod tests {
         c.store_file(&u, 100, 6, &src).unwrap();
         c.store_file(&u, 100, 6, &src).unwrap();
 
-        assert!(!c.blob_path(&u).with_extension("tmp").exists());
+        assert!(!has_temp_file(&c));
         assert_eq!(c.read_range(&u, 100, 6, 0, 6).unwrap(), b"staged");
     }
 
@@ -2897,8 +3349,8 @@ mod tests {
 
         c.store_block_geometry(&u, 1, size, &sizes);
         assert_eq!(
-            c.block_geometry(&u, 1, size),
-            Some(BlockGeometry::from_sizes(&sizes))
+            c.block_geometry(&u, 1, size).as_deref(),
+            Some(&BlockGeometry::from_sizes(&sizes))
         );
         assert!(
             c.block_geometry(&u, 2, size).is_none(),
@@ -3286,6 +3738,79 @@ mod tests {
         assert!(c2.recovered_writes().is_empty());
     }
 
+    /// The cache as the next daemon opens it.
+    fn reopen(c: ContentCache, dir: &Path) -> ContentCache {
+        let (content, db) = (c.content_dir.clone(), c.db.clone());
+        drop(c);
+        ContentCache::open(content, dir.join("pins.json"), 0, db).unwrap()
+    }
+
+    fn a_write(uid: &NodeUid, len: u64) -> StagedWrite {
+        StagedWrite {
+            uid: uid.to_string(),
+            len,
+            base_size: 0,
+            base_mtime: 100,
+            authored: vec![(0, len)],
+            complete: true,
+            based_on: None,
+        }
+    }
+
+    /// A daemon killed at any point of staging a synced write leaves it where
+    /// the next one finds it: with its sidecar in scratch, or in staging
+    /// (`docs/BUGS.md` B384).
+    #[test]
+    fn a_synced_write_is_described_wherever_staging_it_stopped() {
+        let (c, d) = cache();
+        let write = a_write(&uid("a"), 6);
+        let (_f, scratch) = c.create_scratch().unwrap();
+        std::fs::write(&scratch, b"synced").unwrap();
+        c.mark_scratch_durable(&scratch, &write).unwrap();
+        // The bytes cannot get to staging: a folder has their name.
+        let to = c.staging_path(&write);
+        std::fs::create_dir(&to).unwrap();
+        assert!(c.stage_write_at(&write, &scratch, &to).is_err());
+        assert!(scratch.exists() && ContentCache::scratch_sidecar(&scratch).exists());
+        assert!(!to.with_extension("json").exists());
+        std::fs::remove_dir(&to).unwrap();
+
+        // Killed with only the sidecar in staging.
+        std::fs::write(to.with_extension("json"), b"{}").unwrap();
+        std::fs::write(to.with_extension(PARTIAL_EXT), b"syn").unwrap();
+        let c = reopen(c, d.path());
+        assert!(std::fs::read_dir(&c.staging_dir).unwrap().next().is_none());
+        let recovered = c.recovered_writes();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(std::fs::read(&recovered[0].0).unwrap(), b"synced");
+
+        // Killed in the middle of the rescue itself.
+        let side = ContentCache::scratch_sidecar(&recovered[0].0);
+        std::fs::rename(&side, c.scratch_dir.join(side.file_name().unwrap())).unwrap();
+        assert!(c.recovered_writes().is_empty());
+        let c = reopen(c, d.path());
+        assert_eq!(c.recovered_writes().len(), 1);
+    }
+
+    #[test]
+    fn staged_writes_know_which_came_later() {
+        let (c, _d) = cache();
+        let a = c.staging_path(&a_write(&uid("a-b"), 1));
+        let b = c.staging_path(&a_write(&uid("a-b"), 1));
+        assert_eq!(staged_after(&b, &a), Some(true));
+        assert_eq!(staged_after(&a, &b), Some(false));
+        assert_eq!(staged_after(&a, &a), Some(false));
+        assert_eq!(staged_after(Path::new("/s/notes-1"), &a), None);
+        // A later run counts from zero again.
+        assert_eq!(
+            staged_after(
+                Path::new("/s/v~a-1700000000002-0"),
+                Path::new("/s/v~a-1700000000001-9")
+            ),
+            Some(true)
+        );
+    }
+
     /// A directory on a *different* filesystem from the cache, so the
     /// cross-device fallbacks can be driven for real rather than reasoned
     /// about. `None` when this machine offers no second filesystem to use, in
@@ -3656,7 +4181,7 @@ mod tests {
             b"nobody describes me",
             "staging is never cleared on startup"
         );
-        assert!(leftover.exists());
+        assert!(!leftover.exists(), "it describes no bytes (B400)");
     }
 
     #[test]

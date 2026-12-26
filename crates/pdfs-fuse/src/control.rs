@@ -74,7 +74,7 @@ fn album_change(
     let Some(album) = parse_uid(uid) else {
         return CtlResponse::error(CoreError::invalid(format!("bad album uid: {uid}")));
     };
-    let photos = match Core::parse_uids(photos) {
+    let photos = match pdfs_vfs::trash::parse_uids(photos) {
         Ok(photos) => photos,
         Err(e) => return CtlResponse::error(e),
     };
@@ -431,6 +431,7 @@ fn touched_topics(request: &CtlRequest) -> &'static [Topic] {
         | R::RemoveFromAlbum { .. }
         | R::SetPhotoFavorite { .. }
         | R::UploadPhoto { .. } => &[Topic::Photos],
+        R::SetLocationReads { .. } => &[Topic::Places],
         R::TrashNodes { .. } => &[Topic::Files, Topic::Photos, Topic::Trash, Topic::Conflicts],
         R::Rename { .. } | R::Move { .. } | R::CreateFolder { .. } | R::UploadPaths { .. } => {
             &[Topic::Files, Topic::Conflicts]
@@ -447,7 +448,9 @@ fn touched_topics(request: &CtlRequest) -> &'static [Topic] {
             RefreshScope::Photos { .. } => &[],
         },
         R::RenameDevice { .. } | R::DeleteDevice { .. } => &[Topic::Devices],
-        R::AdoptDevice { .. } | R::MigrateDevice { .. } => &[Topic::Devices, Topic::Locations],
+        R::AdoptDevice { .. } | R::RegisterDevice | R::MigrateDevice { .. } => {
+            &[Topic::Devices, Topic::Locations]
+        }
         R::AddSyncFolder { .. }
         | R::AttachSyncFolder { .. }
         | R::RemoveSyncFolder { .. }
@@ -465,6 +468,8 @@ fn touched_topics(request: &CtlRequest) -> &'static [Topic] {
         | R::UpdateShareRoleByUid { .. }
         | R::RemoveShareEntry { .. }
         | R::RemoveShareEntryByUid { .. }
+        | R::ResendShareInvite { .. }
+        | R::ResendShareInviteByUid { .. }
         | R::CreatePublicLink { .. }
         | R::CreatePublicLinkByUid { .. }
         | R::RemovePublicLink { .. }
@@ -634,9 +639,8 @@ fn handle_control_conn(core: &Core, username: &str, mountpoint: &Path, stream: U
         Ok(CtlRequest::PhotosTimeline { .. }
             | CtlRequest::PhotoDuplicates
             | CtlRequest::PhotoSimilar
-            | CtlRequest::PhotoPlaces
-            | CtlRequest::PlacePhotos { .. }
-            | CtlRequest::PlaceLocations { .. }
+            | CtlRequest::PhotoMap
+            | CtlRequest::PhotosByUid { .. }
             | CtlRequest::PhotosOnThisDay { .. }
             | CtlRequest::PhotoGroup { .. }
             | CtlRequest::PhotoAlbums
@@ -785,7 +789,8 @@ fn handle_control_conn(core: &Core, username: &str, mountpoint: &Path, stream: U
                 }
             }
         },
-        Ok(CtlRequest::TrashNodes { uids, files_only }) => match Core::parse_uids(&uids) {
+        Ok(CtlRequest::TrashNodes { uids, files_only }) => match pdfs_vfs::trash::parse_uids(&uids)
+        {
             Ok(parsed) => match core.trash_photos(&parsed, files_only) {
                 Ok((trashed, failed)) => CtlResponse::Trashed {
                     trashed,
@@ -1116,7 +1121,9 @@ fn filter_gallery_response(
             }
             sets.retain(|set| set.len() > 1);
         }
-        CtlResponse::PhotoLocations { items } => items.retain(|located| visible(&located.photo)),
+        CtlResponse::PhotoMap { points, .. } => {
+            points.retain(|point| !visibility.media.contains(&point.uid));
+        }
         _ => {}
     }
     response

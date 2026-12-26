@@ -69,11 +69,7 @@ pub(crate) struct DevicesWidgets {
 /// computer's row opens its backup read-only, in the same list as My files.
 pub(crate) fn build_devices_page() -> (gtk4::Widget, DevicesWidgets) {
     let group = adw::PreferencesGroup::new();
-    let clamp = adw::Clamp::builder().child(&group).build();
-    let scroll = gtk4::ScrolledWindow::builder()
-        .vexpand(true)
-        .child(&clamp)
-        .build();
+    let scroll = scrolled_column(&group);
 
     // Browse: a path bar over the list, as on Shared with me.
     let files = FileList::new();
@@ -87,15 +83,7 @@ pub(crate) fn build_devices_page() -> (gtk4::Widget, DevicesWidgets) {
     back.add_css_class("flat");
     let crumb = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
     crumb.set_valign(gtk4::Align::Center);
-    let crumb_scroll = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::External)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
-        .child(&crumb)
-        .build();
-    let path_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    path_bar.append(&back);
-    path_bar.append(&crumb_scroll);
+    let path_bar = path_bar(&back, &crumb);
     let files_empty = adw::StatusPage::builder()
         .icon_name("folder-open-symbolic")
         .title(gettext("This folder is empty"))
@@ -107,16 +95,11 @@ pub(crate) fn build_devices_page() -> (gtk4::Widget, DevicesWidgets) {
     files_content.add_named(&files.views, Some("list"));
     files_content.add_named(&files_empty, Some("empty"));
     let browse = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    set_page_margins(&browse);
     browse.append(&path_bar);
     browse.append(&files_content);
 
-    let retry = gtk4::Button::builder()
-        .label(gettext("Retry"))
-        .halign(gtk4::Align::Center)
-        .build();
-    retry.add_css_class("pill");
-    retry.add_css_class("suggested-action");
-    retry.set_visible(false);
+    let retry = retry_button();
     let status = adw::StatusPage::builder()
         .icon_name("computer-symbolic")
         .vexpand(true)
@@ -131,13 +114,7 @@ pub(crate) fn build_devices_page() -> (gtk4::Widget, DevicesWidgets) {
     content.add_named(&browse, Some("browse"));
     content.add_named(&status, Some("status"));
 
-    let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    inner.set_margin_top(18);
-    inner.set_margin_bottom(18);
-    inner.set_margin_start(18);
-    inner.set_margin_end(18);
-    inner.append(&content);
-    let (frame, header, _) = page_frame(&gettext("Computers"), &inner);
+    let (frame, header, _) = page_frame(&gettext("Computers"), &content);
     header.pack_end(&layout);
 
     (
@@ -311,7 +288,7 @@ fn load_device_folder(ui: &Rc<Ui>, nav: &[(String, String)]) {
             ui.devices.files_content.set_visible_child_name("empty");
         } else {
             ui.devices.files_content.set_visible_child_name("list");
-            replace_items(&ui.devices.files.model, &entries);
+            show_entries(&ui, &ui.devices.files, &entries);
             // A refresh keeps its place; another folder starts at the top.
             if another_folder {
                 ui.devices.files.scroll_to_top();
@@ -651,6 +628,8 @@ fn never_synced(folder: &SyncFolderInfo) -> bool {
 pub(crate) fn sync_state_label(state: &str, never_synced: bool) -> String {
     match state {
         "syncing" => gettext("syncing…"),
+        // A pass a restart cut short; the next one carries on (B336).
+        "interrupted" => gettext("waiting to resume sync"),
         "error" => gettext("sync error"),
         "conflict" => gettext("needs attention"),
         _ if never_synced => gettext("waiting for first sync"),
@@ -859,8 +838,8 @@ fn show_restore_picker(
         if items.is_empty() {
             return;
         }
-        // The daemon acks before the downloads finish, like AddSyncFolder — the
-        // rows appear as the periodic refresh picks them up.
+        // The daemon answers once the folders are attached, before their
+        // downloads finish, and with an error that names what it left out.
         run_devices_mutation(
             &ui,
             match &device {
@@ -1194,6 +1173,112 @@ pub(crate) fn prompt_adopt_device(ui: &Rc<Ui>, uid: &str, name: &str) {
     dialog.present(win.as_ref());
 }
 
+/// Ask which of the account's computers this one is, when the daemon will not
+/// guess ([`ErrorKind::ChooseDevice`]).
+pub(crate) fn prompt_choose_computer(ui: &Rc<Ui>) {
+    ui.busy_begin();
+    let rx = spawn_request(ui.dirs.control_socket(), Request::ListDevices);
+    let ui = ui.clone();
+    glib::spawn_future_local(async move {
+        let result = rx.recv().await;
+        ui.busy_end();
+        let failed = gettext("Couldn't list your computers");
+        match result {
+            Ok(Ok(Response::Devices { items })) => show_computer_choice(&ui, items),
+            Ok(Ok(Response::Error { message, .. })) => toast_error(&ui, &failed, &message),
+            _ => toast_error(
+                &ui,
+                &failed,
+                &gettext("The Proton Drive service didn't respond."),
+            ),
+        }
+    });
+}
+
+/// The computers this one could be, the likeliest first: those with its
+/// hostname, then the ones that backed up last.
+fn computers_to_choose(mut devices: Vec<DeviceInfo>, hostname: &str) -> Vec<DeviceInfo> {
+    devices.retain(|d| !d.this_device && d.device_type == "Linux");
+    devices.sort_by_key(|d| (d.name != hostname, std::cmp::Reverse(d.last_sync)));
+    devices
+}
+
+fn show_computer_choice(ui: &Rc<Ui>, devices: Vec<DeviceInfo>) {
+    let devices = computers_to_choose(devices, &glib::host_name());
+    let win = ui_window(ui);
+    let dialog = adw::AlertDialog::builder()
+        .heading(gettext("Which Computer Is This?"))
+        .body(gettext(
+            "Your account has backups of computers that this one could be. Continue one of them if you reinstalled or renamed this computer. A computer that is still in use elsewhere is not this one.",
+        ))
+        .build();
+    let group = adw::PreferencesGroup::new();
+    // Nothing is preselected: a wrong answer mixes up two backups, or leaves
+    // another empty computer in the account.
+    let leader = gtk4::CheckButton::new();
+    let row = |title: &str, subtitle: &str| {
+        let check = gtk4::CheckButton::builder()
+            .valign(gtk4::Align::Center)
+            .group(&leader)
+            .build();
+        let row = adw::ActionRow::builder()
+            .use_markup(false)
+            .title(title)
+            .subtitle(subtitle)
+            .activatable_widget(&check)
+            .build();
+        row.add_prefix(&check);
+        group.add(&row);
+        let dialog = dialog.downgrade();
+        check.connect_toggled(move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.set_response_enabled("choose", true);
+            }
+        });
+        check
+    };
+    let checks: Vec<(gtk4::CheckButton, DeviceInfo)> = devices
+        .into_iter()
+        .map(|dev| (row(&dev.name, &device_subtitle(&dev)), dev))
+        .collect();
+    row(
+        &gettext("None of These"),
+        &gettext("Set up as a new computer"),
+    );
+    dialog.set_extra_child(Some(&group));
+    dialog.add_response("cancel", &gettext("Cancel"));
+    dialog.add_response("choose", &gettext("Continue"));
+    dialog.set_response_appearance("choose", adw::ResponseAppearance::Suggested);
+    dialog.set_response_enabled("choose", false);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    let ui = ui.clone();
+    dialog.connect_response(None, move |_, resp| {
+        if resp != "choose" {
+            return;
+        }
+        let failed = gettext("Couldn't set up this computer");
+        match checks.iter().find(|(check, _)| check.is_active()) {
+            Some((_, dev)) => run_devices_mutation(
+                &ui,
+                Request::AdoptDevice {
+                    uid: Some(dev.uid.clone()),
+                },
+                // Translators: {name} is the name of the computer whose backup this one took over.
+                &gettext_f("Now backing up as “{name}”", &[("name", &dev.name)]),
+                &failed,
+            ),
+            None => run_devices_mutation(
+                &ui,
+                Request::RegisterDevice,
+                &gettext("This computer is set up. Try that again now."),
+                &failed,
+            ),
+        }
+    });
+    dialog.present(win.as_ref());
+}
+
 /// Ask before syncing into another computer's device alongside it, then offer
 /// its folders for syncing here.
 ///
@@ -1406,6 +1491,19 @@ mod tests {
         assert_eq!(this_computer_subtitle(&[on_demand]), "1 folder backed up");
     }
 
+    /// A pass a restart cut short has not failed (`docs/BUGS.md` B336).
+    #[test]
+    fn an_interrupted_pass_is_not_a_sync_error() {
+        assert_eq!(
+            sync_state_label("interrupted", false),
+            "waiting to resume sync"
+        );
+        assert_eq!(
+            this_computer_subtitle(&[folder("interrupted")]),
+            "1 folder backed up"
+        );
+    }
+
     #[test]
     fn folders_needing_attention_are_counted_not_hidden() {
         // The per-folder rows live on the Sync page, so this row is the only
@@ -1460,6 +1558,27 @@ mod tests {
         assert!(restore_picker_body(Some("laptop")).contains("“laptop”"));
         assert!(restore_picker_body(None).contains("this computer"));
         assert!(nothing_to_restore(Some("laptop")).contains("“laptop”"));
+    }
+
+    #[test]
+    fn a_computer_with_this_hostname_is_the_likeliest_choice() {
+        let named = |name: &str, last_sync, this_device| DeviceInfo {
+            name: name.into(),
+            this_device,
+            ..device("Linux", last_sync)
+        };
+        let devices = vec![
+            named("old", Some(5), false),
+            named("recent", Some(9), false),
+            named("here", None, false),
+            named("this one", Some(9), true),
+            device("Windows", Some(9)),
+        ];
+        let names: Vec<_> = computers_to_choose(devices, "here")
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(names, ["here", "recent", "old"]);
     }
 
     fn device(device_type: &str, last_sync: Option<i64>) -> DeviceInfo {

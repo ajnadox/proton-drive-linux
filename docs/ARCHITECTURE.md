@@ -31,19 +31,33 @@ disagree, the source is right.
 graph TD
     CLI["pdfs-cli: pdfs, pdfs daemon"]
     GUI["pdfs-gui: pdfs-app, pdfs-tray, pdfs-prompt"]
-    FUSE["pdfs-fuse: the daemon"]
-    CORE["pdfs-core: database, cache, config, control protocol"]
-    SDK["proton-drive-rs: Drive API and cryptography"]
+    DAEMON["pdfs-daemon: run loop"]
+    FUSE["pdfs-fuse: mounts, photos, control server"]
+    VFS["pdfs-vfs: mounted files"]
+    SYNC["pdfs-sync: synced folders"]
+    SCHED["pdfs-sched: admission"]
+    DRIVE["pdfs-drive: DriveApi, FakeDrive"]
+    STORE["pdfs-store: database, content cache"]
+    CORE["pdfs-core: config, control protocol, sign-in"]
+    SHARED["proton-gallery-*, proton-media-rs: shared with the other apps"]
+    SDK["proton-drive-rs, proton-sdk: Drive API and cryptography"]
 
-    CLI --> FUSE
-    CLI --> CORE
+    CLI --> DAEMON --> FUSE
     GUI --> CORE
-    FUSE --> CORE
-    FUSE --> SDK
+    FUSE --> VFS & SYNC & SHARED
+    SYNC --> SCHED
+    VFS --> DRIVE & STORE
+    SYNC --> DRIVE & STORE
+    STORE --> CORE
+    DRIVE --> CORE
+    SHARED --> SDK
     CORE --> SDK
     CLI -.->|control socket| FUSE
     GUI -.->|control socket| FUSE
 ```
+
+An arrow means "depends on". Where a crate also depends on one further down, the arrow is left out.
+`pdfs-acceptance`, which runs the client against a real account, is not shown.
 
 | Crate | Holds |
 |---|---|
@@ -52,7 +66,7 @@ graph TD
 | [`pdfs-drive`](../crates/pdfs-drive) | The `DriveApi` seam over the SDK, the call counter (`counted`), and `FakeDrive` for the simulations |
 | [`pdfs-sync`](../crates/pdfs-sync) | The mirror engine: its passes (`mirror`), split into the walks (`mirror::walk`), applying a plan (`mirror::apply`) and the push pass (`mirror::push`), its engine thread (`mirror::engine`), its reads and writes of the local disk in one module (`mirror::local`), and the parts with no I/O: planner, what each walk proves about a path (`evidence`), pass model and pass trace. It owns its state (`SyncParts`), reads and writes its tables only through `SyncStore`, and reaches the daemon only through `SyncHost` |
 | [`pdfs-sched`](../crates/pdfs-sched) | The admission port: a service describes each step of background work it is about to run (`Step`: its class and its root) and waits for a `Permit` from an `Admission`. `Bounded` admits a fixed number at once. The mirror engine admits every upload, download and folder creation of a pass through it |
-| [`pdfs-vfs`](../crates/pdfs-vfs) | The mounted-files service, with no kernel adapter: the tree (`tree`: nodes, stable inodes, per-mount roots), the reserved inodes (`ids`), the open files (`open`: write handles and their authored ranges, released writes waiting for upload, directory handles, `fallocate` rules), the open-file service (`files`: open, write, resize, fsync and close, behind the `FilesHost` port), the namespace service (`namespace`: create, mkdir, unlink, rmdir and rename behind the `NamespaceHost` port, and the settling of a cut-off replacing rename), a headless adapter that serves both by path (`headless`) and the scenarios every adapter has to pass (`conformance`), and what the mount accepted but has not sent yet (`writes`: queued revisions, nodes removed here, echoes of our own changes). Errors are typed; the FUSE adapter maps them to errno |
+| [`pdfs-vfs`](../crates/pdfs-vfs) | The mounted-files service, with no kernel adapter: the tree (`tree`: nodes, stable inodes, per-mount roots), the reserved inodes (`ids`), the open files (`open`: write handles and their authored ranges, released writes waiting for upload, directory handles, `fallocate` rules), the open-file service (`files`: open, write, resize, fsync and close, behind the `FilesHost` port), the namespace service (`namespace`: create, mkdir, unlink, rmdir and rename behind the `NamespaceHost` port, and the settling of a cut-off replacing rename), the Drive trash (`trash`), a file's versions (`revisions`), sharing (`sharing`) and search (`search`), a headless adapter that serves both by path (`headless`) and the scenarios every adapter has to pass (`conformance`), and what the mount accepted but has not sent yet (`writes`: queued revisions, nodes removed here, echoes of our own changes). Errors are typed; the FUSE adapter maps them to errno |
 | [`pdfs-fuse`](../crates/pdfs-fuse) | The daemon: FUSE handlers (`filesystem`), finding nodes (`resolve`), folder listings and file sizes (`listing`, `sizes`), reads (`reads`), queueing and the drain (`enqueue`, `queue`, `drain`, `upload`), calls sent straight to Drive (`remote`), requests by path (`requests`), startup recovery (`recovery`), pins, search, trash, the shared tree (`shared`), the link state (`link`), remote events (`background`), the daemon's side of the sync engine (`sync`, which implements `SyncHost`), moves between locations (`relocate`), control handlers (`control`), push events (`events`), photos, sharing, devices, the supervisor, and the simulation tests (`sim/`) |
 | [`pdfs-daemon`](../crates/pdfs-daemon) | The daemon's composition root: waits for a session, opens the database and the content cache, resumes the session and mounts, then remounts or retries with a backoff and records each failure |
 | [`pdfs-cli`](../crates/pdfs-cli) | The `pdfs` binary. `pdfs daemon` runs `pdfs_daemon::run` in-process; every other command is a control-socket client |
@@ -82,6 +96,11 @@ id** (`lid`), given when the row is made and never changed. Rows link to their p
   table. `~/ProtonDrive` and each online-only synced folder are FUSE sessions rooted at different
   nodes of that tree; each session calls its own root inode 1 and translates at the kernel
   boundary.
+- **Finding a child by name.** `State::child` answers a lookup. A folder with 64 children or more
+  gets an index from the hash of the name to its inodes on the first lookup (`tree/kids.rs`). The
+  tree notes each inode whose node changed, and the index catches up from those notes before the
+  next lookup, so no code that changes a node has to think of it. Debug builds use the index for
+  every folder and compare each answer with a search through all children.
 
 ### Listings on demand
 
@@ -132,7 +151,10 @@ files mountpoint stays in `config.json`; its row is written at start as a copy o
 before the network:
 
 1. **Whole-file blob.** A file kept available offline is downloaded completely into the content
-   cache and read from there.
+   cache and read from there. The 32 copies read last stay open (`MAX_OPEN_COPIES`), so a read
+   checks a copy's file only once. A copy that is replaced or evicted is closed at once, which
+   gives its disk space back. Windows opens the copy for each read, as an open file there cannot
+   be replaced.
 2. **Stream ring.** An in-memory ring of recently decrypted blocks (`RING_BYTES`, 128 MiB). The
    kernel reads in pieces far smaller than a block.
 3. **Block cache.** Blocks on disk under `content/blocks/`. They count against `cache_budget` and
@@ -173,11 +195,7 @@ only means more work is queued.
 | `unlink`, `rmdir` | The node leaves the tree; ops queued for it are dropped (`queue_trash`) | `trash`, or nothing for a node Drive never saw |
 
 A rename or move asked for over the control socket (`pdfs rename`, `pdfs move`, the app) is queued
-the same way, and always when the node already has something queued, so it cannot overtake it
-(`docs/BUGS.md` B149).
-
-`"local_first": false` in `config.json` brings back the old path for this release: while online,
-these calls go to Drive inside the syscall. It is removed in the next release (§13).
+the same way, so it cannot overtake a change the node already has queued (`docs/BUGS.md` B149).
 
 ### Content
 
@@ -257,7 +275,8 @@ rewrite: they find the parent's uid through `parent_lid`.
 ### Conflicts
 
 A `revision` op stores the revision it was based on. If Drive's current revision differs and is
-not one this daemon sealed itself (`own_sealed_rev` table), the queued bytes are kept as a
+not one this daemon sealed itself (`own_sealed_rev` table) or sent without hearing that it landed
+(`sent_upload`, the SHA-1 noted before each upload), the queued bytes are kept as a
 conflict copy (`Core::revision_conflict`) next to the remote version. A name taken on Drive by a
 node this machine has not seen lands under a conflict name too. Both go to the activity log.
 
@@ -303,6 +322,32 @@ event for a revision in `own_sealed_rev` is our own echo, not a change from else
 `run_photos_event_sync` follows the photos volume with its own cursor. Photos are not in the mount,
 so it only drops gallery rows or marks the timeline stale (`TIMELINE_TTL`, 60 s).
 
+A feed that Drive closes to the account ends in `ScopeAccessLost`. It is applied once, and the feed is
+then asked once an hour.
+
+`run_account_sync` (`account.rs`) follows the account's own feed, which says that something was shared
+with the account or taken back. While it is read, the list under `Shared with me` is trusted for
+15 minutes instead of one. What is inside a shared folder lies on its owner's volume, which has no feed
+for us, so those listings stay at one minute (`SHARED_LISTING_TTL`). An account whose session may not read
+the feed falls back to one minute for both.
+
+The volume feeds also name shares with external invitees who have a Proton account now. They are stored
+under `convertible_invitations` before the cursor moves, and the same task turns each invitation into one
+for the account.
+
+```mermaid
+flowchart LR
+    F["My files feed"] --> E["run_event_sync"]
+    P["Photos feed"] --> H["run_photos_event_sync"]
+    A["Account feed"] --> S["run_account_sync"]
+    E --> T["Tree, database, kernel"]
+    H --> G["Gallery rows, timeline"]
+    S --> L["Shared with me list"]
+    E -->|registered invitees| C["convertible_invitations"]
+    H -->|registered invitees| C
+    C --> S
+```
+
 `pdfs refresh` drops a cached listing so the next read fetches it again.
 
 ---
@@ -316,14 +361,16 @@ its changes go through the queue like My files.
 
 ### A sync pass
 
-A filesystem watcher (`notify`) and a remote poll every 120 s feed a debounced pass (2 s, at most
-30 s). Passes are serialized per daemon. A pass:
+Three things start a debounced pass (2 s, at most 30 s): the filesystem watcher (`notify`), a change
+the event feed reports in the folder (§6), and a poll every 120 s. Passes are serialized per daemon. A pass:
 
 1. **Walks the local tree.** A path the user may not read, an entry that vanishes mid-scan and a
    name that is not UTF-8 are left out, and the pass drops everything under them, as it drops
    ignored paths, so a left-out path is never read as deleted. An unreadable root and any other
-   I/O error fail the pass.
-2. **Walks the remote tree.**
+   I/O error fail the pass. Between full walks, at most an hour apart, it reads again only what the
+   watcher marked dirty.
+2. **Walks the remote tree.** Between full walks, a day apart, it lists only the folders the event
+   feed marked dirty, as long as the feed is being read.
 3. **Loads the baseline**, the `sync_entry` rows: both sides as of the last successful pass.
 4. **Classifies each path** by comparing local, remote and baseline, with `(mtime, size)` as the
    change signal:
@@ -338,6 +385,10 @@ A filesystem watcher (`notify`) and a remote poll every 120 s feed a debounced p
    | new | — | upload as new |
    | — | new | download as new |
 
+   A path that is a file on one side and a folder on the other, or not what it was at the last pass,
+   is taken apart before that (`pdfs_sync::kinds`). The side that did not change gives way: this
+   pass deletes the old one, and one that follows at once syncs the new one. When both changed,
+   the one here becomes a conflict copy, a folder with all that is in it.
 5. **Applies** the actions, folders before their contents, a few at a time.
 6. **Settles.** The baseline is updated from what actually happened. A failed local delete or
    conflict copy keeps the old baseline.
@@ -374,13 +425,16 @@ baseline therefore also records the active revision id each file was synced at (
 - **An upload checks first.** `upload_revision` reads the node and leaves a file whose revision
   moved since the walk for the next pass, which classifies it as a conflict. A revision committed
   between that check and the SDK's own revision draft is not caught.
+- **A deletion checks first.** Before it trashes a file on Drive, the pass reads its revision, and
+  before a folder, it lists what is left in it. What changed since the walk stays.
 - **The baseline records what was transferred.** A download records the revision the pass
   planned to fetch, not a read-back that may already show a newer one. An upload records the
   read-back only when its SHA-1 is the one sent.
 - **A first sync compares content.** A path present on both sides without a baseline is adopted
   only when the local SHA-1 matches Drive's digest; otherwise it is a conflict.
 
-Remote changes still reach a mirror only through the 120 s poll.
+A remote change reaches a mirror within a poll of the event feed (10 s). The 120 s poll stays as a
+safety net. [SYNC_ENGINE.md](SYNC_ENGINE.md) describes the dirty sets.
 
 ### Moves between locations
 
@@ -487,13 +541,13 @@ both with `pdfs_core::search::relevance_score`, so the prompt can merge them int
 | `pdfs-control` | Accepts control connections; at most 64 handlers |
 | `pdfs-events` | Publishes status, transfer and topic changes to subscribers |
 | `pdfs-sync`, `pdfs-sync-poll` | Mirror passes and the remote poll (§7) |
-| `pdfs-event-sync`, `pdfs-photo-events` | Async tasks on the Tokio runtime that follow the Drive and photos event streams (§6) |
+| `pdfs-event-sync`, `pdfs-photo-events`, `pdfs-account-events` | Async tasks on the Tokio runtime that follow the Drive, photos and account event streams (§6) |
 | `pdfs-gallery` | Async task. Refreshes the gallery's visibility when the photo event feed reports a change, at most once a minute, and otherwise every 10 minutes; listings check it themselves once it is a minute old |
 | Tokio runtime | Remote calls |
 | `pdfs-online-probe` | Probes Drive while offline |
 | `pdfs-pin-keeper` | Checks pins once a second for work: every pin at startup, when the link returns and after the event feed loses continuity, and the pins a batch of remote events changed. Downloads files kept offline that are missing or stale; failures retry with a backoff of 30 s to 30 min (`docs/BUGS.md` B282) |
 | `pdfs-supervisor` | Logs workers that hold one job for minutes, a queue that stops draining, and control requests that never return; samples memory; pings the systemd watchdog only after a round trip over the control socket succeeds (`WatchdogSec=120`) |
-| `pdfs-conflict-sweep` | Optional. After 30 s, then every 5 minutes, finds `(sync-conflict …)` copies identical (size and SHA-1) to their original. `conflict_sweep` decides: `off`, `report` (default) or `enforce`, which trashes them after re-checking each one |
+| `pdfs-conflict-sweep` | Optional. After 30 s, then every 5 minutes, finds `(sync-conflict …)` copies identical (size and SHA-1) to their original. `conflict_sweep` decides: `off`, `report` (default) or `enforce`, which trashes them after re-checking each one and its original |
 | Smaller helpers | `pdfs-localindex` (home index for search), `pdfs-pause` (ends a timed pause), `pdfs-similar` (similar photos, on request), `pdfs-diagnostics` |
 
 Long-running loops wait on one shared `Shutdown` signal instead of sleeping, so a stop joins them
@@ -713,7 +767,6 @@ local state per node as each batch lands.
 
 3.0.0 made the mount local-first. What is still split:
 
-- **The old online path** in `filesystem.rs` and the `local_first` switch go in the next release.
 - **Remote changes** are applied by the event code and by several invalidation helpers. One
   applier for everything that comes from Drive is the next step.
 - **Mirrored folders** still have their own engine (§7). They move onto the local tree and the
@@ -723,7 +776,7 @@ local state per node as each batch lands.
 
 The daemon grew one feature at a time inside `pdfs-fuse`, which now holds the FUSE handlers, the
 drain, the sync engine, photos, thumbnails, takeout, devices, the control server, the supervisor
-and diagnostics. Everything shares one `Core` struct (`lib.rs`) with over seventy fields, so any
+and diagnostics. Everything shares one `Core` struct (`lib.rs`), with over seventy fields then and about 35 now, so any
 code can take any lock in any order, and a new feature can deadlock an old one (`docs/BUGS.md`
 B110, the cold size upgrade, the diagnostics threads stuck behind the database writer). Over
 forty threads are spawned ad hoc, each with its own stop and join rules. The only real seam is
@@ -794,7 +847,8 @@ State that several owners share sits behind a narrow interface of its own:
   code that changes it: it flips the flag, logs the outage and wakes whoever waits. Code reads it
   through `Core::is_online`.
 
-Some areas are services of their own rather than methods on `Core`. `sharing::Sharing` holds
+Some areas are services of their own rather than methods on `Core`. `sharing::Sharing`, in
+`pdfs-vfs`, holds
 only the handles it calls (the client, Drive, the content cache, the transfer list and a read of
 the tree), and every one of its methods takes a node already resolved to its uid. Like the sync
 engine's `Syncer`, it can be built and tested without the rest of the daemon.
@@ -807,13 +861,14 @@ to the activity log. `Core::photos` builds one on demand with the daemon as its
 host, as `Core::syncer` does for the sync engine. Trashing photos stays on `Core`, because it
 checks write authority against the tree and drops open readers.
 
-`trash::Trash` lists the Drive trash, refreshes that listing, and restores or deletes from it. Its
-`TrashHost` port has two methods, both of which reach every mount: re-enumerate the folders a
-restored node comes back into, and forget nodes the server no longer has. `Core::trash` builds it
-on demand.
+`trash::Trash` lists the Drive trash, refreshes that listing, and restores or deletes from it. It
+lives in `pdfs-vfs`, so a daemon without FUSE can offer it too. Its `TrashHost` port has three
+methods: re-enumerate the folders a restored node comes back into, forget nodes the server no
+longer has, and tell whoever shows the listing that it changed. `Core::trash` builds it on demand,
+and `standalone::DriveHost::trash` does the same without a daemon.
 
-`revisions::Revisions` lists, restores, deletes and saves a file's earlier revisions. Like
-`Sharing`, it only takes a node already resolved to its uid. Its `RevisionsHost` port checks that
+`revisions::Revisions`, also in `pdfs-vfs`, lists, restores, deletes and saves a file's earlier
+revisions. Like `Sharing`, it only takes a node already resolved to its uid. Its `RevisionsHost` port checks that
 the node may be written, drops what describes the old content (cached blocks and open readers)
 and fetches it again if it is kept offline, and adds an activity entry.
 
@@ -829,8 +884,9 @@ has no host. Turning the offered folders into synced folders stays on `Core`.
 `maintenance::Maintenance` runs `VACUUM` and the deep integrity check as jobs, one at a time, and
 keeps the last check's findings.
 
-`search::Search` answers searches over the node and home indexes. It holds the database, the
-content cache, the on-demand mounts and the home indexer's busy flag.
+`search::Search`, also in `pdfs-vfs`, answers searches over the node and home indexes. It holds
+the database, the content cache, a way to ask which on-demand folders are mounted and the home
+indexer's busy flag.
 
 `recovery::Recovery` rebuilds the queue after a restart: the pending map, the staging area and
 writes fsynced before the stop. Its `RecoveryHost` port queues a recovered write. Rebuilding the
@@ -908,8 +964,9 @@ size upgrade.
 The change feed, `changes::Changes`, follows Drive's event stream from the cursor in the DB. Each
 event reports one `changes::Fact`: a node bound under a folder (created, edited, renamed or moved
 in), a node unbound from its folder (trashed or deleted), or a rebuild, when changes went by
-unseen. The adapter applies an event and then acknowledges it, which stores the cursor, and
-`Changes::is_repeat` skips a node update applied lately (B123). The FUSE adapter turns facts into
+unseen. The adapter applies an event and then acknowledges it, and stores the cursor with
+`Changes::save` once a whole batch's listings are dropped (B361). `Changes::is_repeat` skips a node
+update applied lately (B123). The FUSE adapter turns facts into
 kernel invalidations in `apply_event`; Cloud Files will turn them into placeholder updates.
 
 The namespace service, `namespace::Namespace`, serves create, mkdir, unlink, rmdir and rename: whether a

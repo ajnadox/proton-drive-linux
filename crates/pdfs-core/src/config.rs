@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use directories::ProjectDirs;
+use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{Error, Result};
@@ -111,6 +111,13 @@ pub fn keyring_service() -> &'static str {
 /// suffixed with the [`instance`] when one is set.
 pub fn app_dir_name() -> String {
     instance_suffixed(APP_NAME, '-')
+}
+
+/// Where the Proton Gallery desktop app keeps its catalog, whether or not it
+/// is installed. This app only ever reads it.
+pub fn gallery_catalog() -> Option<PathBuf> {
+    let dirs = BaseDirs::new()?;
+    Some(dirs.data_dir().join("protongallery/desktop/catalog.db"))
 }
 
 /// Default soft cap on the on-disk content cache (5 GiB). LRU-evicts unpinned
@@ -322,13 +329,6 @@ pub struct AppConfig {
     /// configs predating the field.
     #[serde(default)]
     pub online_map: bool,
-    /// Record a new folder, a new file, a rename or a delete through the mount
-    /// locally and send it from the queue, instead of waiting for Drive in the
-    /// syscall. `None` means on. `false` brings back the old path for one
-    /// release (docs/ROADMAP.md). Defaulted for configs predating
-    /// the field.
-    #[serde(default)]
-    pub local_first: Option<bool>,
     /// Send a file small enough, with its thumbnails, to fit 128 KiB in one
     /// request instead of three or more. `None` means on. `false` uploads
     /// every file in blocks, the way all files went before. Defaulted for
@@ -616,6 +616,12 @@ fn refuse_to_replace_unreadable(path: &Path) -> Result<()> {
     }
 }
 
+/// [`AppDirs::readable_config`] for the file at `path`.
+fn readable_config_at(path: &Path) -> Result<AppConfig> {
+    refuse_to_replace_unreadable(path)?;
+    Ok(load_config_at(path))
+}
+
 /// [`AppDirs::load_config`] for the file at `path`.
 fn load_config_at(path: &Path) -> AppConfig {
     if path.exists() {
@@ -686,20 +692,29 @@ fn lock_config(path: &Path) -> Result<std::fs::File> {
         options.mode(0o600);
     }
     let file = options.open(PathBuf::from(name))?;
-    let deadline = std::time::Instant::now() + CONFIG_LOCK_WAIT;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(e)) => return Err(Error::Io(e)),
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(Error::Other(format!(
-                "{} is being changed by another process; try again",
-                path.display()
-            )));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    // Free nearly always, and then no thread is needed.
+    match file.try_lock() {
+        Ok(()) => return Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(e)) => return Err(Error::Io(e)),
+    }
+    // The kernel wakes a waiter each time the lock is let go. Asking every
+    // 10 ms instead mostly found it taken again while another process made
+    // several changes in a row, and gave up after the whole wait.
+    let (locked, wait) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("pdfs-config-lock".into())
+        .spawn(move || {
+            let taken = file.lock().map(|()| file);
+            // Nobody waits any more: the file drops here, and the lock with it.
+            let _ = locked.send(taken);
+        })?;
+    match wait.recv_timeout(CONFIG_LOCK_WAIT) {
+        Ok(taken) => taken.map_err(Error::Io),
+        Err(_) => Err(Error::Other(format!(
+            "{} is being changed by another process; try again",
+            path.display()
+        ))),
     }
 }
 
@@ -723,6 +738,13 @@ impl AppDirs {
     /// Load config from disk, creating default if missing.
     pub fn load_config(&self) -> AppConfig {
         load_config_at(&self.config_path())
+    }
+
+    /// [`load_config`](Self::load_config), but an error for a file that is
+    /// there and cannot be read. For a caller that passes the settings on as
+    /// what the user chose: the defaults standing in for a damaged file are not.
+    pub fn readable_config(&self) -> Result<AppConfig> {
+        readable_config_at(&self.config_path())
     }
 
     /// Persist `config` to [`config_path`](Self::config_path), creating the
@@ -1102,6 +1124,8 @@ mod tests {
         assert!(refuse_to_replace_unreadable(&path).is_ok());
         std::fs::write(&path, br#"{"mountpoint": "/home/me/Pro"#).unwrap();
         assert!(refuse_to_replace_unreadable(&path).is_err(), "truncated");
+        assert!(readable_config_at(&path).is_err());
+        assert!(load_config_at(&path).mountpoint.is_none(), "defaults");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1206,7 +1230,6 @@ mod tests {
             tray_icon_style: TrayIconStyle::Light,
             language: Some("de".to_string()),
             online_map: true,
-            local_first: Some(false),
             small_uploads: Some(false),
             update_check: true,
             update_last_checked: Some(1_760_000_000),
